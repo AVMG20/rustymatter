@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rustymatter
+Comment=Native Mattermost client
+Exec=rustymatter %u
+Icon=rustymatter
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=rustymatter
+MimeType=x-scheme-handler/mmauth;x-scheme-handler/rustymatter;

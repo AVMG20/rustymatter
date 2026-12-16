@@ -1,0 +1,29 @@
+/target
+/.targets
+.DS_Store
+*.swp
+/dist
+target/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+# QA snapshots show test accounts; regenerate locally (docs/qa/TESTER.md)
+docs/qa/shots/
+*.snapshot.png
+
+# Private notes, process docs and local-only tooling (not part of the public repo)
+docs/re/
+docs/comparison.md
+docs/qa/
+docs/PUBLISHING.md
+NEEDS.md
+# Benchmarks launch a third-party client; kept local
+scripts/bench.sh
+scripts/bench.py
+scripts/bench-fill.py
+scripts/bench-window.swift
+site/bench.json
+# QA driver launcher (local test workflow, see docs/qa/TESTER.md)
+scripts/qa-run.sh

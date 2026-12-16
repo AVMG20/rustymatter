@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config clang cmake \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev libzstd-dev libdbus-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked
+
+      # The app's unit tests, then the workspace crates on their own: building them together with
+      # the app turns on serde_json's preserve_order (via gpui), which the crypto crate's blob test
+      # doesn't expect. Live tests (Keychain, dev server) stay #[ignore]d.
+      - name: Test app
+        run: cargo test --locked --bin rustymatter
+      - name: Test crates
+        run: cargo test --locked -p rustymatter-crypto -p rustymatter-markdown -p mm-api -p rustymatter-store
+
+      - name: Release build
+        run: cargo build --locked --release
+
+      - name: Package (Windows zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/windows-package.ps1
+
+      - name: Upload Windows zip
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustymatter-windows-x86_64
+          path: dist/*.zip
+
+      - name: Package (Linux tarball)
+        if: runner.os == 'Linux'
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          D=dist/rustymatter-$VERSION
+          mkdir -p $D/share/applications $D/share/icons/hicolor/512x512/apps
+          cp target/release/rustymatter $D/
+          cp assets/icon/AppIcon.png $D/share/icons/hicolor/512x512/apps/rustymatter.png
+          cp packaging/linux/rustymatter.desktop $D/share/applications/
+          cp packaging/linux/README.txt $D/
+          tar -C dist -czf dist/rustymatter-$VERSION-linux-x86_64.tar.gz rustymatter-$VERSION
+
+      - name: Upload Linux tarball
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustymatter-linux-x86_64
+          path: dist/*.tar.gz

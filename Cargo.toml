@@ -1,0 +1,80 @@
+[workspace]
+members = [".", "crates/crypto", "crates/markdown", "crates/mm-api", "crates/store"]
+exclude = ["vendor/gpui_platform_apple"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+
+[package]
+name = "rustymatter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustymatter-crypto = { path = "crates/crypto" }
+rustymatter-markdown = { path = "crates/markdown" }
+mm-api = { path = "crates/mm-api" }
+rustymatter-store = { path = "crates/store" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+gpui-component = { version = "1.0.0", features = ["tree-sitter", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-css", "tree-sitter-diff", "tree-sitter-go", "tree-sitter-html", "tree-sitter-java", "tree-sitter-javascript", "tree-sitter-kotlin", "tree-sitter-markdown", "tree-sitter-php", "tree-sitter-python", "tree-sitter-ruby", "tree-sitter-rust", "tree-sitter-sql", "tree-sitter-swift", "tree-sitter-toml", "tree-sitter-tsx", "tree-sitter-typescript", "tree-sitter-yaml"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+gpui-base = "1.0.0"
+jiff = "0.2"
+async-channel = "2"
+base64 = "0.22"
+ureq = { version = "3", features = ["json"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "gif", "webp"] }
+dirs = "6"
+
+# build.rs: icon and version info in Windows builds (the same crate GPUI uses for its manifest).
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+mac-notification-sys = "0.6"
+objc2 = "0.6"
+raw-window-handle = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+# Bundled builds post through UserNotifications (the only API that lists the app in System
+# Settings → Notifications); completion handlers are blocks.
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+block2 = "0.6"
+
+# GPUI's Linux backend has no windowing system unless one is enabled.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+notify-rust = "4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+notify-rust = "4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# Local copy of GPUI's Apple renderer with 2 swapchain buffers instead of 3 (~10 MB less RAM per window).
+[patch.crates-io]
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }

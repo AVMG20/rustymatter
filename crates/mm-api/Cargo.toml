@@ -1,0 +1,19 @@
+[package]
+name = "mm-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+ureq = { version = "3", features = ["json"] }
+tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+mio = { version = "1", features = ["os-poll", "os-ext", "net"] }
+async-channel = "2"
+fastrand = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+

@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rustymatter: a native Mattermost client</title>
+<meta name="description" content="Rustymatter is an open-source Mattermost desktop client written in Rust, for macOS, Linux and Windows. MIT licensed, with end-to-end encrypted direct messages.">
+<meta name="theme-color" content="#131519">
+<link rel="icon" type="image/png" href="img/icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#"><img src="img/icon.png" alt="" width="28" height="28">Rustymatter</a>
+    <nav>
+      <a href="#screens">Screens</a>
+      <a href="#encryption" class="hide-sm">Encryption</a>
+      <a href="#platforms" class="hide-sm">Platforms</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/AVMG20/rustymatter" class="hide-sm">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="wrap hero">
+  <h1>Rustymatter</h1>
+  <p class="lede">A desktop client for Mattermost, written in Rust. It runs on macOS, Linux and Windows, and its source code is open under the MIT license.</p>
+  <div class="buttons">
+    <a class="btn primary" href="#download">Download</a>
+    <a class="btn" href="https://github.com/AVMG20/rustymatter">Source code on GitHub</a>
+  </div>
+  <p class="platforms">macOS 13 or later · Linux · Windows</p>
+  <div class="shot">
+    <picture>
+      <source srcset="img/channel.webp" type="image/webp">
+      <img src="img/channel.png" width="2880" height="1800" alt="Rustymatter showing a channel with a code block, a collapsed thread with four replies, reactions and unread badges in the sidebar.">
+    </picture>
+  </div>
+</div>
+
+<section>
+  <div class="wrap">
+    <h2>What it is</h2>
+    <p class="intro">Rustymatter talks to any Mattermost server over the standard REST API and WebSocket. It needs no server plugin. The layout follows Discord: servers on the left, channels next to them, threads in a side panel.</p>
+    <h3 id="features">Features</h3>
+    <div class="facts">
+      <div class="fact"><h3>No browser inside</h3><p>The interface is drawn on the GPU with GPUI, the toolkit of the Zed editor. There is no Electron or web view.</p></div>
+      <div class="fact"><h3>Readable sizes</h3><p>Larger text and avatars than the official app, with a text size setting. People with unread direct messages appear as avatars in the left rail.</p></div>
+      <div class="fact"><h3>Encrypted direct messages</h3><p>Direct and group messages, images and files can be end-to-end encrypted. The lock in the composer turns green once you have verified the other person.</p></div>
+      <div class="fact"><h3>Threads</h3><p>A thread panel and a Threads view with the threads you follow. Replies can also show in the channel, with a quote of the message they answer.</p></div>
+      <div class="fact"><h3>Search</h3><p>Search messages and files on the server with <code>from:</code>, <code>in:</code>, <code>before:</code> and <code>after:</code>. Recent mentions, pinned and saved messages open in the same panel.</p></div>
+      <div class="fact"><h3>Works offline</h3><p>Channels, messages and drafts are cached in a local SQLite database. The app shows your last messages before it reconnects, and queues what you send while offline.</p></div>
+      <div class="fact"><h3>Several servers</h3><p>Sign in to more than one Mattermost server. Each server's teams sit in the same rail.</p></div>
+      <div class="fact"><h3>Keyboard first</h3><p><kbd>⌘K</kbd> jumps to any channel, person or setting, <kbd>⌘⇧F</kbd> searches everywhere.</p></div>
+      <div class="fact"><h3>Emoji</h3><p>Recently used emoji synced with your Mattermost account, custom emoji, and big emoji when a message is only emoji.</p></div>
+      <div class="fact"><h3>Local nicknames</h3><p>Give people a nickname that only you see. It is stored on your computer and never sent to the server.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="screens">
+  <div class="wrap">
+    <h2>Screens</h2>
+    <p class="intro">All screenshots show a demo team with invented people, running on a local test server.</p>
+    <div class="gallery">
+      <figure>
+        <a href="img/thread.png"><div class="shot"><picture><source srcset="img/thread.webp" type="image/webp"><img src="img/thread.png" width="2880" height="1800" loading="lazy" alt="A thread open in the right panel next to the channel."></picture></div></a>
+        <figcaption><strong>Threads.</strong> A thread opens in a side panel next to the channel.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/e2ee.png"><div class="shot"><picture><source srcset="img/e2ee.webp" type="image/webp"><img src="img/e2ee.png" width="2880" height="1800" loading="lazy" alt="An encrypted direct message with lock icons and the Compare keys dialog showing twelve groups of digits."></picture></div></a>
+        <figcaption><strong>Encrypted direct messages.</strong> Each encrypted message and attachment shows a lock. Compare keys to verify the other person.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/releases.png"><div class="shot"><picture><source srcset="img/releases.webp" type="image/webp"><img src="img/releases.png" width="2880" height="1800" loading="lazy" alt="A channel with a pinned checklist, an animated GIF with reactions, and a highlighted mention."></picture></div></a>
+        <figcaption><strong>Markdown, GIFs and mentions.</strong> Task lists, animated GIFs, reactions, and a highlight when someone mentions you.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/search.png"><div class="shot"><picture><source srcset="img/search.webp" type="image/webp"><img src="img/search.png" width="2880" height="1800" loading="lazy" alt="Search results for the word tide, grouped by channel."></picture></div></a>
+        <figcaption><strong>Search.</strong> Results are grouped by channel, with the matches highlighted.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/emoji.png"><div class="shot"><picture><source srcset="img/emoji.webp" type="image/webp"><img src="img/emoji.png" width="2880" height="1800" loading="lazy" alt="The emoji picker filtered on the word heart."></picture></div></a>
+        <figcaption><strong>Emoji and GIF pickers.</strong> Search all emoji, including your server's custom emoji. A GIF picker uses Giphy.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/settings.png"><div class="shot"><picture><source srcset="img/settings.webp" type="image/webp"><img src="img/settings.png" width="2880" height="1800" loading="lazy" alt="Settings, Encryption page, with this device's key fingerprint."></picture></div></a>
+        <figcaption><strong>Settings.</strong> Search all settings, and copy or paste your encryption key to move it to another computer.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section id="encryption">
+  <div class="wrap split">
+    <div>
+      <h2>End-to-end encryption</h2>
+      <p class="intro">Rustymatter encrypts direct and group messages end to end. It uses an existing Mattermost encryption format that other clients also use, so people on different apps can read each other's encrypted messages. The format is described in <a href="https://github.com/AVMG20/rustymatter/blob/main/docs/e2ee-format.md">docs/e2ee-format.md</a>.</p>
+    </div>
+    <ul>
+      <li><strong>Keys live on your device.</strong> Public keys are published in your Mattermost profile. The server only stores ciphertext and needs no plugin.</li>
+      <li><strong>Standard primitives.</strong> X25519 key agreement, Ed25519 signatures, AES-256-GCM and HPKE to wrap message keys. Attachments are encrypted too.</li>
+      <li><strong>Trust on first use.</strong> If someone's keys change, Rustymatter warns you and waits until you accept them. Compare a 60-digit code to mark a person as verified.</li>
+      <li><strong>Move keys to a new computer.</strong> Approve the request on a computer you already use and compare a short code, or copy and paste your key.</li>
+      <li><strong>Cross-checked.</strong> Messages and key transfers sealed by Rustymatter open with Apple's CryptoKit, and the other way round, in automated tests.</li>
+      <li><strong>Only direct and group messages.</strong> Channel messages are not encrypted.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="platforms">
+  <div class="wrap">
+    <h2>Platforms and license</h2>
+    <div class="facts">
+      <div class="fact"><h3>macOS</h3><p>macOS 13 or later, as an app bundle. Encryption keys are kept in the Keychain.</p></div>
+      <div class="fact"><h3>Linux</h3><p>Wayland and X11. Encryption keys are kept in the Secret Service (GNOME Keyring, KWallet).</p></div>
+      <div class="fact"><h3>Windows</h3><p>Encryption keys and sign-ins are kept in the Windows Credential Manager.</p></div>
+      <div class="fact"><h3>Open source</h3><p>The source code is on <a href="https://github.com/AVMG20/rustymatter">GitHub</a> under the <a href="https://github.com/AVMG20/rustymatter/blob/main/LICENSE">MIT license</a>. Bug reports and pull requests are welcome.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap">
+    <h2>Download</h2>
+    <div class="buttons">
+      <a class="btn primary" href="https://github.com/AVMG20/rustymatter/releases/latest/download/Rustymatter-macos-arm64.zip">macOS (Apple silicon)</a>
+      <a class="btn primary" href="https://github.com/AVMG20/rustymatter/releases/latest/download/Rustymatter-windows-x86_64.zip">Windows (64-bit)</a>
+    </div>
+    <p class="intro">The builds are not signed yet. On macOS, right-click the app and choose Open the first time. On Windows, click More info and then Run anyway. All builds are on the <a href="https://github.com/AVMG20/rustymatter/releases">releases page</a>. To build it yourself you need a current stable Rust toolchain from <a href="https://rustup.rs">rustup.rs</a>.</p>
+    <div class="cols">
+      <div>
+        <h3>macOS</h3>
+        <p class="note">Needs the Xcode command line tools.</p>
+<pre><code>git clone https://github.com/AVMG20/rustymatter
+cd rustymatter
+./bundle.sh --install</code></pre>
+      </div>
+      <div>
+        <h3>Linux</h3>
+        <p class="note">Needs the Vulkan, Wayland, X11 and fontconfig development packages.</p>
+<pre><code>git clone https://github.com/AVMG20/rustymatter
+cd rustymatter
+cargo build --release
+./target/release/rustymatter</code></pre>
+      </div>
+      <div>
+        <h3>Windows</h3>
+        <p class="note">Needs the MSVC build tools.</p>
+<pre><code>git clone https://github.com/AVMG20/rustymatter
+cd rustymatter
+cargo build --release
+.\target\release\rustymatter.exe</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>Rustymatter is free software under the <a href="https://github.com/AVMG20/rustymatter/blob/main/LICENSE">MIT license</a>.</p>
+    <p>Rustymatter is not affiliated with Mattermost, Inc. Mattermost is a trademark of Mattermost, Inc.</p>
+  </div>
+</footer>
+</body>
+</html>
