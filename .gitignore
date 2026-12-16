@@ -27,3 +27,6 @@ scripts/bench-window.swift
 site/bench.json
 # QA driver launcher (local test workflow, see docs/qa/TESTER.md)
 scripts/qa-run.sh
+
+# bitploy app link for the website
+site/.bitploy
