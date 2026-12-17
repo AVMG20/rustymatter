@@ -221,6 +221,8 @@ pub fn post_arrived(state: &ServerState, post_id: &str, mentioned: bool, cx: &mu
         platform::deliver(&state.server.id, &d, sound);
         if is_mention && prefs.bounce_on_mention {
             platform::bounce();
+            #[cfg(target_os = "windows")]
+            crate::taskbar::flash(cx);
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -274,6 +276,10 @@ pub fn refresh_badge(cx: &mut App) {
     }
     let dots = crate::settings::settings(cx).badge_dot;
     let text = badge_text(mentions, unreads, dots);
+    // Every time, not only on change: a taskbar button that didn't exist yet gets it now
+    // (the taskbar module skips windows that already show this badge).
+    #[cfg(target_os = "windows")]
+    crate::taskbar::set_badge(text.as_deref(), cx);
     let g = cx.global_mut::<NotifyGlobal>();
     if g.badge == text {
         return;
@@ -656,7 +662,8 @@ mod platform {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod platform {
     //! Linux: freedesktop notifications over D-Bus (pure-Rust zbus); a click on the banner
-    //! ("default" action) opens the post. Windows: toast notifications (no click routing yet).
+    //! ("default" action) opens the post. Windows: toast notifications under the app's own id
+    //! (`crate::taskbar`), no click routing yet.
     //! Each banner waits for its click on its own short-lived thread, nothing polls.
 
     use super::{Decision, OpenRequest};
@@ -703,6 +710,9 @@ mod platform {
             #[cfg(target_os = "windows")]
             {
                 let _ = req;
+                if let Some(id) = crate::taskbar::notification_app_id() {
+                    n.app_id(id);
+                }
                 if sound != "none" {
                     n.sound_name("Default");
                 }
@@ -716,10 +726,11 @@ mod platform {
         }
     }
 
-    /// No dock bounce off macOS (the banner is the attention signal).
+    /// No dock bounce here (Windows flashes the taskbar button, see `crate::taskbar`).
     pub fn bounce() {}
 
-    /// No dock badge on Linux / Windows yet (Unity launcher API / taskbar overlay icon).
+    /// No launcher badge on Linux yet (Unity launcher API); Windows draws its taskbar overlay in
+    /// `crate::taskbar` (it needs the windows).
     pub fn set_badge(_text: Option<&str>) {}
 }
 

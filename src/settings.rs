@@ -739,9 +739,14 @@ impl SettingsView {
                 Some("Notifications say “New message” instead of the text"),
                 toggle("hide-content", s.hide_content, |s, v| s.hide_content = v),
             ))
-            .child(section_title("Dock"))
+            .child(section_title(if cfg!(windows) { "Taskbar" } else { "Dock" }))
             .child(self.row("notifications.badge_dot", "Dot for unread messages", Some("Otherwise the badge counts mentions only"), toggle("badge-dot", s.badge_dot, |s, v| s.badge_dot = v)))
-            .child(self.row("notifications.bounce", "Bounce on mention", None, toggle("bounce", s.bounce_on_mention, |s, v| s.bounce_on_mention = v)))
+            .child(self.row(
+                "notifications.bounce",
+                if cfg!(windows) { "Flash on mention" } else { "Bounce on mention" },
+                None,
+                toggle("bounce", s.bounce_on_mention, |s, v| s.bounce_on_mention = v),
+            ))
     }
 
     fn encryption_page(&self, cx: &mut Context<Self>) -> Div {

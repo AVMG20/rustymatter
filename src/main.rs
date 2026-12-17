@@ -25,6 +25,7 @@ mod settings;
 mod settings_index;
 mod sidebar;
 mod switcher;
+mod taskbar;
 mod theme;
 mod threads_view;
 mod ui;
@@ -33,6 +34,9 @@ use gpui::*;
 use gpui_component::{Root, TitleBar};
 
 fn main() {
+    // Before any window: the taskbar groups windows and names notifications by this id.
+    #[cfg(windows)]
+    taskbar::init();
     // mmauth:// (SSO callback) and mattermost:// links arrive before or after launch; queue them for the app.
     let (url_tx, url_rx) = async_channel::unbounded::<String>();
     let application = gpui_platform::application().with_assets(assets::Assets);

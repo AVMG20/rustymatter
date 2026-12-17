@@ -29,6 +29,9 @@ macro_rules! entry {
     };
 }
 
+/// The section with the app icon's badge.
+const DOCK: &str = if cfg!(windows) { "Taskbar" } else { "Dock" };
+
 pub static INDEX: &[Entry] = &[
     // ---- Accounts
     entry!(Accounts, "Servers", "Servers", "The servers you're signed in to and whether they're connected", ["account", "server", "connection", "status", "online", "offline", "workspace"], "accounts.servers"),
@@ -54,8 +57,15 @@ pub static INDEX: &[Entry] = &[
     entry!(Notifications, "Desktop notifications", "Notify me about", "All messages, mentions and DMs, or nothing", ["alerts", "banners", "mentions", "dm", "mute", "desktop", "do not disturb"], "notifications.mode"),
     entry!(Notifications, "Desktop notifications", "Sound", "The sound a notification plays", ["audio", "ping", "chime", "silent", "alert"], "notifications.sound"),
     entry!(Notifications, "Desktop notifications", "Hide message text", "Notifications say “New message” instead of the text", ["privacy", "preview", "content", "private"], "notifications.hide_content"),
-    entry!(Notifications, "Dock", "Dot for unread messages", "Otherwise the badge counts mentions only", ["dock", "badge", "dot", "unread", "count", "icon"], "notifications.badge_dot"),
-    entry!(Notifications, "Dock", "Bounce on mention", "The Dock icon bounces when someone mentions you", ["dock", "attention", "jump", "icon"], "notifications.bounce"),
+    entry!(Notifications, DOCK, "Dot for unread messages", "Otherwise the badge counts mentions only", ["dock", "taskbar", "badge", "dot", "unread", "count", "icon"], "notifications.badge_dot"),
+    entry!(
+        Notifications,
+        DOCK,
+        if cfg!(windows) { "Flash on mention" } else { "Bounce on mention" },
+        if cfg!(windows) { "The taskbar button flashes when someone mentions you" } else { "The Dock icon bounces when someone mentions you" },
+        ["dock", "taskbar", "flash", "attention", "jump", "icon"],
+        "notifications.bounce"
+    ),
     // ---- Encryption
     entry!(Encryption, "Encryption", if MAC { "Encryption on this Mac" } else { "Encryption on this computer" }, "End-to-end encryption for direct and group messages", ["e2ee", "end-to-end", "encrypt", "security", "privacy", "lock", "enable"], "encryption.enabled"),
     entry!(Encryption, "Encryption", "Set up encryption", "Create keys, or get them from your other device", ["setup", "keys", "new device", "transfer", "request keys"], "encryption.setup"),

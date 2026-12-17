@@ -75,7 +75,13 @@ fn webhook_name(post: &Post) -> &str {
     post.prop_str("override_username").unwrap_or("")
 }
 
-fn groups_with(prev: &Post, post: &Post) -> bool {
+/// Whether a post counts as encrypted for grouping: sealed already, or still being encrypted
+/// before it is sent (it gets its encrypted prop only then, which would regroup it a moment later).
+fn looks_encrypted(entry: &rustymatter_store::PostEntry) -> bool {
+    entry.post.is_encrypted() || entry.unsealed && entry.revealed.is_some()
+}
+
+fn groups_with((prev, prev_sealed): (&Post, bool), (post, sealed): (&Post, bool)) -> bool {
     prev.user_id == post.user_id
         && post.create_at - prev.create_at < GROUP_WINDOW_MS
         && post.create_at >= prev.create_at
@@ -86,7 +92,7 @@ fn groups_with(prev: &Post, post: &Post) -> bool {
         && webhook_name(prev) == webhook_name(post)
         // A plain message after an encrypted one (or the other way round) starts its own group,
         // so its lock (or warning padlock) shows in a header instead of only on hover.
-        && prev.is_encrypted() == post.is_encrypted()
+        && prev_sealed == sealed
         // Reactions and attachments close a message visually; the next one starts a new group.
         && prev.metadata.reactions.is_empty()
         && prev.metadata.files.is_empty()
@@ -108,7 +114,7 @@ pub fn build_rows(state: &ServerState, input: &RowsInput) -> Vec<Row> {
         let mut days = input.order.iter().filter_map(|id| state.posts.get(id)).map(|e| time::day_key(e.post.create_at));
         days.next().is_some_and(|first| days.any(|d| d != first))
     };
-    let mut prev: Option<&Post> = None; // previous post row (None after a separator)
+    let mut prev: Option<(&Post, bool)> = None; // previous post row (None after a separator)
     let mut last_day: Option<i32> = None;
     let mut divider_done = input.new_from.is_none();
     let mut replies_header_at: Option<usize> = None;
@@ -173,11 +179,11 @@ pub fn build_rows(state: &ServerState, input: &RowsInput) -> Vec<Row> {
         // Under CRT a root with replies ends with a thread footer: the next post starts a new group.
         let prev_has_footer = !thread
             && input.hide_replies
-            && prev.is_some_and(|p| p.reply_count > 0 || state.threads.get(&p.id).is_some_and(|t| t.reply_count > 0));
-        let grouped = !is_root_of_thread && !prev_has_footer && prev.is_some_and(|p| groups_with(p, post));
+            && prev.is_some_and(|(p, _)| p.reply_count > 0 || state.threads.get(&p.id).is_some_and(|t| t.reply_count > 0));
+        let grouped = !is_root_of_thread && !prev_has_footer && prev.is_some_and(|p| groups_with(p, (post, looks_encrypted(entry))));
         let reference = !thread && !post.root_id.is_empty() && !grouped;
         rows.push(Row::Post { id: id.clone(), grouped, reference });
-        prev = Some(post);
+        prev = Some((post, looks_encrypted(entry)));
 
         if thread {
             if is_root_of_thread {
@@ -362,6 +368,22 @@ mod tests {
         let rows = build_rows(&state, &inp);
         assert!(matches!(rows[0], Row::Date { .. }), "{rows:?}");
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Date { .. })).count(), 2, "{rows:?}");
+    }
+
+    #[test]
+    fn message_being_encrypted_joins_the_encrypted_group() {
+        let mut sealed = post("a", "u1", T);
+        sealed.props.insert(mm_api::models::E2EE_PROP.into(), serde_json::Value::String("{}".into()));
+        let (mut state, order) = state_with(vec![sealed, post("b", "u1", T + 1000)]);
+        let pending = state.posts.get_mut("b").unwrap();
+        pending.unsealed = true;
+        pending.revealed = Some(rustymatter_store::Revealed::Text {
+            text: "hi".into(),
+            files: Vec::new(),
+            verified: rustymatter_store::Trust::Verified,
+        });
+        let rows = build_rows(&state, &input(&order));
+        assert_eq!(rows[3], Row::Post { id: "b".into(), grouped: true, reference: false });
     }
 
     #[test]
