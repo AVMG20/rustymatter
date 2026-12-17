@@ -43,7 +43,8 @@ identity with many previous keys (after repeated resets) would no longer fit.
   Native deps (Debian names): `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
   libvulkan-dev libfontconfig-dev libfreetype-dev libssl-dev`; at runtime Vulkan or GL (Mesa).
 - Windows: on Windows, `cargo build --release` then `pwsh scripts/windows-package.ps1` →
-  `dist/rustymatter-<version>-windows-x86_64.zip`. From macOS/Linux, `scripts/windows-cross.sh
+  `dist/rustymatter-<version>-windows-x86_64.exe` (the bare exe is the release; from macOS,
+  `scripts/windows-release.sh` builds the same exe). From macOS/Linux, `scripts/windows-cross.sh
   check|build` cross-compiles with cargo-xwin in Docker; GPUI's D3D11 shaders need `fxc.exe`, so
   cross debug builds embed placeholder shaders (link, but render nothing) and cross release builds
   fail. Release builds hide the console (`windows_subsystem = "windows"`).

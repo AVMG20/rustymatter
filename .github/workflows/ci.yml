@@ -45,17 +45,17 @@ jobs:
       - name: Release build
         run: cargo build --locked --release
 
-      - name: Package (Windows zip)
+      - name: Package (Windows exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: scripts/windows-package.ps1
 
-      - name: Upload Windows zip
+      - name: Upload Windows exe
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: rustymatter-windows-x86_64
-          path: dist/*.zip
+          path: dist/*.exe
 
       - name: Package (Linux tarball)
         if: runner.os == 'Linux'

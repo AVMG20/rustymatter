@@ -1,17 +1,17 @@
 #!/bin/sh
-# Windows x86_64 release zip cross-compiled on macOS:
-#   scripts/windows-release.sh   → dist/rustymatter-<version>-windows-x86_64.zip
+# Windows x86_64 release exe cross-compiled on macOS:
+#   scripts/windows-release.sh   → dist/rustymatter-<version>-windows-x86_64.exe
 #
 # Needs: rustup target x86_64-pc-windows-msvc, cargo-xwin (`cargo install --locked cargo-xwin`;
 # it downloads the MSVC CRT + Windows SDK libraries and accepts Microsoft's license through
-# XWIN_ACCEPT_LICENSE=1), Homebrew llvm + lld (clang-cl, lld-link, llvm-rc), msitools, zip, and
+# XWIN_ACCEPT_LICENSE=1), Homebrew llvm + lld (clang-cl, lld-link, llvm-rc), msitools, and
 # Docker with linux/amd64 emulation (Rosetta).
 #
 # GPUI's D3D11 shaders must be compiled by fxc.exe, which only exists for Windows. This script
 # takes fxc.exe and d3dcompiler_47.dll from the Windows SDK installer on Microsoft's Visual Studio
 # CDN, runs them under Wine in an amd64 Docker container, and hands the .cso files to the build
 # through GPUI_SHADERS_DIR. Everything is cached under .targets/ (win-tools, win-shaders, win).
-# The same zip comes from a Windows machine or CI via scripts/windows-package.ps1.
+# The same exe comes from a Windows machine or CI via scripts/windows-package.ps1.
 set -e
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -98,14 +98,7 @@ if LC_ALL=C grep -q "$HOME" "$CARGO_TARGET_DIR/$TARGET/release/rustymatter.exe";
   echo "warning: rustymatter.exe still contains $HOME" >&2
 fi
 
-# 4. Zip: one folder with Rustymatter.exe and README.txt (like scripts/windows-package.ps1).
-STAGE=$(mktemp -d)
-mkdir "$STAGE/rustymatter-$VERSION"
-cp "$CARGO_TARGET_DIR/$TARGET/release/rustymatter.exe" "$STAGE/rustymatter-$VERSION/Rustymatter.exe"
-cp packaging/windows/README.txt "$STAGE/rustymatter-$VERSION/README.txt"
+# 4. The release is the bare exe (like scripts/windows-package.ps1); it needs no other files.
 mkdir -p dist
-ZIP=$ROOT/dist/rustymatter-$VERSION-windows-x86_64.zip
-rm -f "$ZIP"
-(cd "$STAGE" && zip -q -X -r "$ZIP" "rustymatter-$VERSION")
-rm -rf "$STAGE"
-echo "dist/rustymatter-$VERSION-windows-x86_64.zip"
+cp "$CARGO_TARGET_DIR/$TARGET/release/rustymatter.exe" "dist/rustymatter-$VERSION-windows-x86_64.exe"
+echo "dist/rustymatter-$VERSION-windows-x86_64.exe"

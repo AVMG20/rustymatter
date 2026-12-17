@@ -25,8 +25,11 @@ Ready-made builds are on the [releases page](https://github.com/AVMG20/rustymatt
 
 - macOS (Apple silicon): `Rustymatter-macos-arm64.zip`. Unzip and move Rustymatter to Applications.
   The app is not notarized yet: the first time, right-click it and choose **Open**.
-- Windows (64-bit): `Rustymatter-windows-x86_64.zip`. Unzip and run `rustymatter.exe`. It is not
-  signed yet: when SmartScreen warns, click **More info** and then **Run anyway**.
+- Windows (64-bit, Windows 10 or later): `Rustymatter-windows-x86_64.exe`. Put it anywhere and
+  run it; there is nothing to install. It is not signed yet: when SmartScreen warns, click
+  **More info** and then **Run anyway**. Sign-in tokens and encryption keys are kept in the
+  Windows Credential Manager, data in `%APPDATA%\dev.rustymatter.app` and the cache in
+  `%LOCALAPPDATA%\dev.rustymatter.app`; to uninstall, delete the exe and those two folders.
 
 Linux users build it from source (below).
 
