@@ -230,7 +230,7 @@ impl GifPicker {
             .when_some(match state {
                 ImageState::Ready(path) => Some(path),
                 _ => None,
-            }, |d, path| d.child(img(path).w(px(COL_W)).h(px(h)).object_fit(ObjectFit::Cover)))
+            }, |d, path| d.child(img(path).object_fit(ObjectFit::Cover).id("gif").w(px(COL_W)).h(px(h))))
             .tooltip(ui::tooltip(if g.title.is_empty() { "GIF".to_string() } else { g.title.clone() }))
             .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
             .into_any_element()

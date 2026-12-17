@@ -385,7 +385,8 @@ impl Render for Lightbox {
         let counter: SharedString = format!("{} / {}", self.index + 1, self.images.len()).into();
 
         let picture = match shown {
-            Some(path) => img(path).w(w).h(h).object_fit(ObjectFit::Contain).rounded(px(4.)).into_any_element(),
+            // An element id lets GPUI animate a GIF (its frame index is element state).
+            Some(path) => img(path).object_fit(ObjectFit::Contain).id(("lightbox-image", self.index)).w(w).h(h).rounded(px(4.)).into_any_element(),
             None => div()
                 .w(w.min(px(480.)))
                 .h(h.min(px(320.)))

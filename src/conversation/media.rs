@@ -286,7 +286,8 @@ impl MessagePane {
         let state = self.image_path(key, cx);
         let content = match (state, mini) {
             (ImageState::Ready(path), _) if gif && !animate => img(still_source(path)).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-            (ImageState::Ready(path), _) => cached_img(path, cx).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+            // GPUI only animates an image with an element id (the frame index is element state).
+            (ImageState::Ready(path), _) => cached_img(path, cx).object_fit(ObjectFit::Cover).id("image").size_full().into_any_element(),
             // Blur-up: the tiny preview scaled up is soft enough to read as a blur.
             (_, Some(mini)) => img(mini).size_full().object_fit(ObjectFit::Cover).opacity(0.85).into_any_element(),
             (ImageState::Loading, None) => div().size_full().bg(color(palette::HOVER)).into_any_element(),
