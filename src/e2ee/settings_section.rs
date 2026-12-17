@@ -369,11 +369,6 @@ fn account_block(account: &Account, reveal: Option<&Reveal>, cx: &App) -> Div {
     let status: Div = match &account.status {
         Status::Starting => muted("Loading encryption keys…"),
         Status::Ready { .. } => muted("On. Direct and group messages with people who use encryption can be end-to-end encrypted."),
-        Status::NeedsSetup => muted(if cfg!(target_os = "macos") {
-            "Encryption isn't set up for this account yet. New keys are stored in your keychain."
-        } else {
-            "Encryption isn't set up for this account yet. New keys are stored in this computer's credential store."
-        }),
         Status::NeedsChoice { other_devices } => muted(format!(
             "Your account already has encryption keys on {} other {}. Get them from there to read your encrypted messages here, or use separate keys on this {}.",
             other_devices,
@@ -387,12 +382,6 @@ fn account_block(account: &Account, reveal: Option<&Reveal>, cx: &App) -> Div {
 
     let mut actions = h_flex().gap_2().flex_wrap();
     match &account.status {
-        Status::NeedsSetup => {
-            let id = server_id.clone();
-            actions = actions.child(
-                Button::new("e2ee-setup").label("Set up encryption").primary().small().disabled(busy).on_click(move |_, _, cx| super::create_separate_keys(&id, cx)),
-            );
-        }
         Status::NeedsChoice { .. } if account.request.is_none() => {
             let (a, b) = (server_id.clone(), server_id.clone());
             actions = actions
@@ -405,7 +394,7 @@ fn account_block(account: &Account, reveal: Option<&Reveal>, cx: &App) -> Div {
         }
         _ => {}
     }
-    if matches!(account.status, Status::NeedsSetup | Status::NeedsChoice { .. } | Status::Failed(_)) && account.request.is_none() {
+    if matches!(account.status, Status::NeedsChoice { .. } | Status::Failed(_)) && account.request.is_none() {
         let id = server_id.clone();
         actions = actions.child(
             Button::new("e2ee-paste").label("Paste key…").small().ghost().disabled(busy).on_click(move |_, window, cx| open_paste_key(id.clone(), window, cx)),

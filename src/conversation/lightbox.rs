@@ -51,7 +51,7 @@ impl LightboxImage {
 }
 
 /// Giphy / Tenor media URLs.
-fn is_gif_service(url: &str) -> bool {
+pub(super) fn is_gif_service(url: &str) -> bool {
     let host = url.split("://").nth(1).and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or("").to_ascii_lowercase();
     let host = host.rsplit('@').next().unwrap_or(&host).to_string();
     ["giphy.com", "tenor.com", "gfycat.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))

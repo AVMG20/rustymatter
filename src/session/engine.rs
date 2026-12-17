@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/// How often other people's statuses are refreshed (the official web app uses one minute).
+const STATUS_POLL: Duration = Duration::from_secs(60);
+
 pub(super) struct Outgoing {
     pub new: NewPost,
     pub tries: u32,
@@ -45,6 +48,8 @@ pub(super) struct Runtime {
     pub users_inflight: HashSet<Id>,
     pub users_unknown: HashSet<Id>,
     pub users_task: Option<Task<()>>,
+    /// Refreshes everyone's status every `STATUS_POLL` (the server only pushes my own changes).
+    pub status_poll: Option<Task<()>>,
     pub fetching_channels: HashSet<Id>,
     pub fetching_categories: HashSet<Id>,
     pub images: HashMap<ImageKey, ImageState>,
@@ -101,6 +106,7 @@ impl Runtime {
             users_inflight: HashSet::new(),
             users_unknown: HashSet::new(),
             users_task: None,
+            status_poll: None,
             fetching_channels: HashSet::new(),
             fetching_categories: HashSet::new(),
             images: HashMap::new(),
@@ -527,6 +533,9 @@ impl Session {
             Ok(data) => {
                 let first = !self.rt.synced;
                 self.rt.synced = true;
+                if self.rt.status_poll.is_none() {
+                    self.start_status_poll(cx);
+                }
                 if let Some(me) = &data.me {
                     if !self.state.me.is_empty() && self.state.me != me.id {
                         self.drop_foreign_cache(&me.id, cx);
@@ -888,6 +897,44 @@ impl Session {
             cx.background_executor().timer(Duration::from_millis(30)).await;
             let _ = this.update(cx, |s, cx| s.flush_user_queue(cx));
         }));
+    }
+
+    /// Mattermost sends `status_change` only to the user whose status changed, so other people's
+    /// statuses are polled, like the official clients do.
+    fn start_status_poll(&mut self, cx: &mut Cx) {
+        self.rt.status_poll = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(STATUS_POLL).await;
+            if this.update(cx, |s, cx| s.poll_statuses(cx)).is_err() {
+                break;
+            }
+        }));
+    }
+
+    fn poll_statuses(&mut self, cx: &mut Cx) {
+        if self.rt.offline || self.rt.auth_expired || !self.rt.synced {
+            return;
+        }
+        let mut ids: Vec<Id> = self.state.statuses.keys().cloned().collect();
+        if !self.state.me.is_empty() && !ids.contains(&self.state.me) {
+            ids.push(self.state.me.clone());
+        }
+        self.call(
+            cx,
+            move |c| {
+                let mut out: Vec<Status> = Vec::new();
+                for chunk in ids.chunks(100) {
+                    out.extend(c.statuses_by_ids(chunk)?);
+                }
+                Ok(out)
+            },
+            |s, r, cx| match r {
+                Ok(statuses) => {
+                    let changes = s.state.set_statuses(&statuses);
+                    s.apply(changes, cx);
+                }
+                Err(e) => log::warn!("status refresh failed: {e}"),
+            },
+        );
     }
 
     fn flush_user_queue(&mut self, cx: &mut Cx) {

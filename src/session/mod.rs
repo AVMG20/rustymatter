@@ -109,6 +109,9 @@ pub enum ImageKey {
     CustomEmoji(Id),
     /// Any http(s) URL; fetched through the server's image proxy when it has one.
     External(String),
+    /// An http(s) URL fetched directly, never through the server: GIF links in encrypted
+    /// messages, which the server must not learn.
+    Direct(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]

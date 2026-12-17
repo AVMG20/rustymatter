@@ -47,6 +47,11 @@ fn hm(z: &Zoned, h24: bool) -> String {
     z.strftime(if h24 { "%H:%M" } else { "%-I:%M %p" }).to_string()
 }
 
+/// "14:02" or "2:02" (no AM/PM): the hover time of a grouped message, under its header's time.
+pub fn clock_short_as(ms: i64, h24: bool) -> String {
+    zoned(ms).strftime(if h24 { "%H:%M" } else { "%-I:%M" }).to_string()
+}
+
 /// "14:02" or "2:02 PM", by the app's clock setting.
 pub fn clock(ms: i64) -> String {
     clock_as(ms, clock24())

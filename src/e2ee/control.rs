@@ -153,16 +153,27 @@ impl EncryptionControl for Control {
                 .into(),
             };
         }
+        // Someone without keys: plain by default (no warning, nothing is wrong). Turned on
+        // anyway, messages are encrypted to everyone who has keys; the others can't read them.
         if !keys.without_keys.is_empty() {
             let who = names(&conv.session, &keys.without_keys, cx);
             let verb = if keys.without_keys.len() == 1 { "doesn't" } else { "don't" };
-            let tooltip: SharedString = if on {
-                format!("{who} {verb} use end-to-end encryption yet, so messages here can't be encrypted. Click to send unencrypted.")
+            let them = if keys.without_keys.len() == 1 && !group { "they" } else { "those people" };
+            return if on {
+                LockState::On {
+                    tooltip: format!(
+                        "Encrypted, but {who} {verb} use end-to-end encryption, so {them} can't read new messages. Click to send unencrypted."
+                    )
+                    .into(),
+                }
             } else {
-                format!("Not encrypted: {who} {verb} use end-to-end encryption yet. Click to encrypt anyway once they do.")
-            }
-            .into();
-            return LockState::Warning { tooltip };
+                LockState::Off {
+                    tooltip: format!(
+                        "Not encrypted: {who} {verb} use end-to-end encryption. Click to encrypt anyway ({them} won't be able to read it)."
+                    )
+                    .into(),
+                }
+            };
         }
         if on {
             let base = if group {
@@ -268,7 +279,7 @@ impl EncryptionControl for Control {
 pub(crate) fn routes_through_prepare(account: Option<(&Status, Option<bool>)>) -> bool {
     match account {
         None => true,
-        Some((Status::Disabled | Status::NeedsSetup, _)) => false,
+        Some((Status::Disabled, _)) => false,
         Some((_, Some(false))) => false,
         Some(_) => true,
     }
@@ -338,7 +349,6 @@ mod tests {
         }
         // Encryption not used on this device at all.
         assert!(!routes_through_prepare(Some((&Status::Disabled, Some(true)))));
-        assert!(!routes_through_prepare(Some((&Status::NeedsSetup, None))));
     }
 
     #[test]

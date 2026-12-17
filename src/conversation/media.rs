@@ -543,10 +543,14 @@ impl MessagePane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let meta = {
+        let (meta, encrypted) = {
             let state = &self.session.read(cx).state;
-            state.post(post_id).map(|e| e.post.metadata.images.clone()).unwrap_or_default()
+            let entry = state.post(post_id);
+            (entry.map(|e| e.post.metadata.images.clone()).unwrap_or_default(), entry.is_some_and(|e| e.post.is_encrypted()))
         };
+        // Embeds of encrypted posts are built locally from the decrypted text: never ask the
+        // server (its image proxy) for them.
+        let image_key = |url: &str| if encrypted { ImageKey::Direct(url.to_string()) } else { ImageKey::External(url.to_string()) };
         let mut out = Vec::new();
         for (n, embed) in embeds.iter().enumerate() {
             match embed.kind.as_str() {
@@ -556,7 +560,7 @@ impl MessagePane {
                     let (w, h) = (m.map(|m| m.width).unwrap_or(0), m.map(|m| m.height).unwrap_or(0));
                     let dims = fit(w, h, MAX_W, MAX_H);
                     let image = LightboxImage {
-                        key: ImageKey::External(embed.url.clone()),
+                        key: image_key(&embed.url),
                         preview: None,
                         name: embed.url.rsplit('/').next().unwrap_or("image").to_string(),
                         width: w,
@@ -571,7 +575,7 @@ impl MessagePane {
                     let tip: SharedString = image.title().into();
                     out.push(self.image_tile(
                         format!("embimg-{post_id}-{n}").into(),
-                        ImageKey::External(embed.url.clone()),
+                        image_key(&embed.url),
                         dims,
                         gif,
                         move |_, window, cx| {

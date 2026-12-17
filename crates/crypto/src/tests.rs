@@ -24,7 +24,7 @@ fn wire_constants_are_the_formats() {
     // Byte-for-byte what other clients of the format send and expect.
     assert_eq!(
         PLACEHOLDER,
-        "\u{1F512} Encrypted message. Open it in Swiftymost to read it."
+        "\u{1F512} Encrypted message."
     );
     assert_eq!(PROP_ENCRYPTED, "swiftymost_encrypted");
     assert_eq!(PROP_KEY_REQUEST, "swiftymost_key_request");

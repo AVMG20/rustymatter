@@ -46,10 +46,6 @@ pub trait Storage: Send + Sync {
     fn delete_identity(&self) -> Result<()>;
     fn load_trust(&self) -> Result<TrustData>;
     fn save_trust(&self, data: &TrustData) -> Result<()>;
-    /// Keys may be generated without asking (test identities on the dev server only).
-    fn auto_create(&self) -> bool {
-        false
-    }
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -170,9 +166,6 @@ impl Storage for FileStorage {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
-    }
-    fn auto_create(&self) -> bool {
-        true
     }
     fn load_trust(&self) -> Result<TrustData> {
         read_trust(&self.trust_path)

@@ -36,6 +36,7 @@ impl Session {
             ImageKey::File(id) => dir.join("file").join(cache::safe_name(id)),
             ImageKey::CustomEmoji(id) => dir.join("emoji").join(cache::safe_name(id)),
             ImageKey::External(url) => dir.join("ext").join(format!("{:016x}", cache::fnv64(url))),
+            ImageKey::Direct(url) => dir.join("ext").join(format!("d{:016x}", cache::fnv64(url))),
         })
     }
 
@@ -115,7 +116,7 @@ impl Session {
                     Err(e) => {
                         // External URLs may carry tokens in their query: log the host only.
                         match &key {
-                            ImageKey::External(url) => log::debug!("external image {}: {e}", url.split(['?', '#']).next().unwrap_or("").rsplit_once('/').map_or("", |(base, _)| base)),
+                            ImageKey::External(url) | ImageKey::Direct(url) => log::debug!("external image {}: {e}", url.split(['?', '#']).next().unwrap_or("").rsplit_once('/').map_or("", |(base, _)| base)),
                             _ => log::debug!("image {key:?}: {e}"),
                         }
                         ImageState::Failed
@@ -482,6 +483,13 @@ fn fetch_image(c: &Client, key: &ImageKey, version: i64, proxy: bool, dest: &Pat
             } else {
                 c.fetch_external(url, dest, MAX_EXTERNAL_IMAGE)?;
             }
+            return Ok(());
+        }
+        ImageKey::Direct(url) => {
+            if !url.starts_with("https://") {
+                return Err(ApiError::Io("unsupported image address".into()));
+            }
+            c.fetch_external(url, dest, MAX_EXTERNAL_IMAGE)?;
             return Ok(());
         }
     };

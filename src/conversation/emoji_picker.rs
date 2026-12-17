@@ -246,7 +246,7 @@ impl EmojiPicker {
         match &item.glyph {
             Some(g) => div().text_size(size).line_height(size + px(4.)).child(SharedString::from(g.clone())).into_any_element(),
             None => match custom_emoji_path(&self.session, &item.name, cx) {
-                Some(path) => img(path).size(size + px(2.)).object_fit(ObjectFit::Contain).into_any_element(),
+                Some(path) => img(path).id(SharedString::from(format!("emoji-{}", item.name))).size(size + px(2.)).object_fit(ObjectFit::Contain).into_any_element(),
                 None => div().size(size).rounded(px(4.)).bg(color(palette::HOVER)).into_any_element(),
             },
         }

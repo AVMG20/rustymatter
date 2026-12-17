@@ -487,7 +487,8 @@ searchable server-side; note this in the empty state of a DM search (local decry
   per-channel choices) is a `0600` JSON file in the data directory. On first sign-in to a server:
   (1) Rustymatter's own item → (2) if the profile already publishes other devices, offer "Get keys from
   your other Mac" (key transfer with a comparison code), "Paste key…" or "Use separate keys on this Mac"
-  → (3) otherwise "Set up encryption" generates and publishes new keys.
+  → (3) otherwise new keys are generated and published right away, so a new user is encrypted
+  without doing anything.
 - Settings ▸ Encryption ▸ **Copy key…** puts this device's identity on the clipboard
   (`rustymatter-key-v1:` + base64 of the identity blob, `rustymatter_crypto::keyexport`) after a warning,
   and clears it after 60 s. **Paste key…** takes that text (or the bare blob, or the blob as hex), shows

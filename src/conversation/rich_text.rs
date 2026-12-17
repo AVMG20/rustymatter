@@ -185,6 +185,10 @@ impl Element for RichText {
     ) {
         let layout = self.styled.layout().clone();
 
+        self.styled.paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
+
+        // Over the text, not under it: inline code and mentions paint their own background,
+        // which would otherwise hide the selection there. The color is translucent.
         if let Some(handle) = &state.handle {
             let projection = handle.update_runs(
                 &[TextSelectionRun::new(self.text.clone(), layout.clone(), bounds).with_document_order(self.order)],
@@ -199,8 +203,6 @@ impl Element for RichText {
                 }
             }
         }
-
-        self.styled.paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
 
         if self.links.is_empty() {
             return;

@@ -15,7 +15,7 @@ wrapped once for each recipient device.
 | Thing | Value |
 |---|---|
 | Post prop with the envelope | `swiftymost_encrypted` (a string containing JSON) |
-| Post `message` of an encrypted post | `🔒 Encrypted message. Open it in Swiftymost to read it.` |
+| Post `message` of an encrypted post | `🔒 Encrypted message.` (only shown by clients without E2EE; receivers detect encryption by the prop, never by this text) |
 | User prop with the published devices | `swiftymost_encrypted` (a string containing JSON) |
 | User props for key transfer | `swiftymost_key_request`, `swiftymost_key_transfer` |
 | File name of an encrypted upload | `Encrypted file` |

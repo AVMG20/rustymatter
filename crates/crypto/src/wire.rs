@@ -22,8 +22,8 @@ pub const PROP_KEY_REQUEST: &str = "swiftymost_key_request";
 /// User prop: the answer to a key request.
 pub const PROP_KEY_TRANSFER: &str = "swiftymost_key_transfer";
 
-/// The `message` of an encrypted post, shown by clients that cannot decrypt. Other clients
-/// write and expect exactly this text (also on edits).
-pub const PLACEHOLDER: &str = "🔒 Encrypted message. Open it in Swiftymost to read it.";
+/// The `message` of an encrypted post (also on edits), shown by clients that cannot decrypt.
+/// Encryption is detected by [`PROP_ENCRYPTED`], never by this text.
+pub const PLACEHOLDER: &str = "🔒 Encrypted message.";
 /// The upload file name of every encrypted attachment.
 pub const ENCRYPTED_FILE_NAME: &str = "Encrypted file";

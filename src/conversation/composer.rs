@@ -1121,12 +1121,12 @@ impl Composer {
             return "Edit message".into();
         }
         if !self.root_id.is_empty() {
-            return if self.encrypted(cx) { "Encrypted reply…".into() } else { "Reply to thread…".into() };
+            return if super::encryption::likely_encrypted(&self.channel_id, cx) { "Encrypted reply…".into() } else { "Reply to thread…".into() };
         }
         let state = &self.session.read(cx).state;
         let kind = state.channels.get(&self.channel_id).map(|c| c.kind).unwrap_or_default();
         let name = state.channel_name(&self.channel_id);
-        match (kind, self.encrypted(cx)) {
+        match (kind, super::encryption::likely_encrypted(&self.channel_id, cx)) {
             (ChannelType::Direct, true) => format!("Encrypted message to {}", first_name(&name)),
             (ChannelType::Group, true) => "Encrypted message to the group".into(),
             (ChannelType::Direct, false) => format!("Message {name}"),
@@ -1556,7 +1556,7 @@ impl Composer {
                         let glyph_el = match glyph {
                             Some(g) => div().w(px(20.)).text_size(px(16.)).child(SharedString::from(g.clone())).into_any_element(),
                             None => match super::pane::custom_emoji_path_cached(&session, name, cx) {
-                                Some(path) => img(path).size(px(18.)).object_fit(ObjectFit::Contain).into_any_element(),
+                                Some(path) => img(path).id(SharedString::from(format!("emoji-{name}"))).size(px(18.)).object_fit(ObjectFit::Contain).into_any_element(),
                                 None => div().w(px(20.)).into_any_element(),
                             },
                         };

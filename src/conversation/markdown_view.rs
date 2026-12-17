@@ -742,7 +742,7 @@ fn render_text(text: &RText, r: &MdRender, counter: &mut Counter, cx: &mut App) 
                         .id(ElementId::Name(format!("{}-e{}", r.id, counter.next()).into()))
                         .flex_none()
                         .tooltip(crate::ui::tooltip(tip))
-                        .child(img(source).size(px(size)).object_fit(ObjectFit::Contain)),
+                        .child(img(source).id("emoji").size(px(size)).object_fit(ObjectFit::Contain)),
                 );
             }
             None => row = row.child(div().min_w_0().child(rich(text, range.clone(), r, counter))),

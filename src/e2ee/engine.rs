@@ -74,8 +74,6 @@ pub(crate) fn decide_send(
 pub enum Setup {
     /// An identity is loaded and published.
     Ready { created: bool },
-    /// No keys anywhere and nothing published: keys are generated only when the user asks.
-    NeedsSetup,
     /// No identity here, but the account already publishes devices: the user has to choose
     /// between getting the keys from another Mac and separate keys on this one.
     NeedsChoice { other_devices: usize },
@@ -223,9 +221,9 @@ impl Engine {
     // ---- identity ----------------------------------------------------------------------------
 
     /// Loads this device's identity from the secret store and makes sure it is published
-    /// (republished only when the device is missing from the profile). Without keys nothing is
-    /// generated: the user chooses (another device's keys, a pasted key, or new keys) — except
-    /// test identities on the dev server.
+    /// (republished only when the device is missing from the profile). When the account
+    /// already publishes other devices the user chooses (another device's keys, a pasted key, or
+    /// new keys); with no keys anywhere, new keys are generated and published right away.
     pub fn bootstrap(&self) -> Result<Setup> {
         // The session may still carry another account's user id from the cache: no keys are
         // loaded, created or published until the server confirms who is signed in. (Offline:
@@ -246,11 +244,8 @@ impl Engine {
         if !published.is_empty() {
             return Ok(Setup::NeedsChoice { other_devices: published.len() });
         }
-        if self.storage.auto_create() {
-            self.create_identity()?;
-            return Ok(Setup::Ready { created: true });
-        }
-        Ok(Setup::NeedsSetup)
+        self.create_identity()?;
+        Ok(Setup::Ready { created: true })
     }
 
     /// Settings ▸ Paste key…: makes a pasted identity this device's key. The current one (if
@@ -624,7 +619,7 @@ impl Engine {
             return Ok(new);
         }
         let identity = self.identity().ok_or_else(|| anyhow!("encryption is not set up on this Mac"))?;
-        let recipients = self.recipients(&members)?;
+        let recipients = self.recipients(&members, self.choice(&new.channel_id) == Some(true))?;
 
         let mut sealed_files = Vec::with_capacity(files.len());
         let mut file_ids = Vec::with_capacity(files.len());
@@ -655,14 +650,18 @@ impl Engine {
     }
 
     /// Every current device of every member, fetched fresh and pinned. Nobody may be left out
-    /// silently: a member without devices or with
-    /// changed keys fails the whole send.
-    fn recipients(&self, members: &[String]) -> Result<Vec<DeviceKey>> {
+    /// silently: a member without devices or with changed keys fails the whole send, except
+    /// that `skip_keyless` (the lock was turned on by hand, or an edit) leaves out other
+    /// members who don't use encryption at all.
+    fn recipients(&self, members: &[String], skip_keyless: bool) -> Result<Vec<DeviceKey>> {
         let devices = self.fetch_devices(members, true)?;
         let mut recipients = Vec::new();
         for member in members {
             let list = devices.get(member).cloned().unwrap_or_default();
             if list.is_empty() {
+                if skip_keyless && *member != self.me {
+                    continue;
+                }
                 bail!(crypto::Error::NoKeys(self.display_name(member)));
             }
             let name = self.display_name(member);
@@ -690,7 +689,8 @@ impl Engine {
         if members.is_empty() {
             bail!("encrypted messages exist only in direct and group messages");
         }
-        let recipients = self.recipients(&members)?;
+        // The post is already encrypted: anyone without keys couldn't read it before either.
+        let recipients = self.recipients(&members, true)?;
         let ctx = PostContext { channel_id: &post.channel_id, user_id: &self.me, root_id: &post.root_id };
         Ok(crypto::seal_edit(old, text, &ctx, &recipients, &identity)?)
     }

@@ -45,9 +45,6 @@ pub enum Status {
     Ready {
         created: bool,
     },
-    /// There are no keys for this account here and it publishes none:
-    /// keys are generated only when the user asks.
-    NeedsSetup,
     /// The account already publishes devices but this Mac has no keys: the user picks between
     /// getting them from the other Mac and separate keys.
     NeedsChoice { other_devices: usize },
@@ -60,7 +57,6 @@ impl From<Setup> for Status {
     fn from(setup: Setup) -> Self {
         match setup {
             Setup::Ready { created } => Status::Ready { created },
-            Setup::NeedsSetup => Status::NeedsSetup,
             Setup::NeedsChoice { other_devices } => Status::NeedsChoice { other_devices },
             Setup::Disabled => Status::Disabled,
         }
@@ -162,7 +158,7 @@ pub fn setup_notice(session: &Entity<Session>, cx: &App) -> Option<String> {
         Status::Ready { .. } | Status::Starting => None,
         Status::Disabled => Some(format!("Encryption is turned off on this {device}. Turn it on to read these messages.")),
         Status::Failed(_) => Some(format!("Encryption couldn't start on this {device}, so these messages can't be read.")),
-        Status::NeedsSetup | Status::NeedsChoice { .. } => {
+        Status::NeedsChoice { .. } => {
             Some(format!("Encryption isn't set up on this {device}. Set up or paste your key to read these messages."))
         }
     }

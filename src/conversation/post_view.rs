@@ -244,6 +244,12 @@ impl MessagePane {
             Some(t) => (None, Some(t.replies)),
             None => (None, None),
         };
+        // The server can't embed a link it can't read: a decrypted message that is just a GIF
+        // link (GIF picker) gets its image embed here (fetched directly, see `ImageKey::Direct`).
+        let sealed_gif = (reveal && post.is_encrypted() && matches!(entry.revealed, Some(crate::session::Revealed::Text { .. })))
+            .then(|| text.trim())
+            .filter(|t| t.starts_with("https://") && !t.chars().any(char::is_whitespace) && super::lightbox::is_gif_service(t))
+            .map(str::to_string);
         Some(PostVm {
             user_id: post.user_id.clone(),
             name,
@@ -270,7 +276,7 @@ impl MessagePane {
             reactions: if deleted { Vec::new() } else { state.reactions(id) },
             files: if deleted { Vec::new() } else { files },
             files_view,
-            embeds: if deleted { Vec::new() } else { post.metadata.embeds.clone() },
+            embeds: if deleted { Vec::new() } else if let Some(url) = &sealed_gif { vec![image_embed(url)] } else { post.metadata.embeds.clone() },
             attachments: post.props.get("attachments").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())).cloned(),
             // Encrypted posts are resealed on edit, so only posts this device can read are editable.
             can_edit: state.can_edit(id)
@@ -278,7 +284,7 @@ impl MessagePane {
             can_delete: state.can_delete(id),
             icon_override: post.prop_str("override_icon_url").filter(|u| !u.is_empty() && post.from_webhook()).map(str::to_string),
             me_action: post.kind == "me",
-            media_link_only: !deleted && is_media_link_only(text, &post.metadata.embeds),
+            media_link_only: !deleted && (sealed_gif.is_some() || is_media_link_only(text, &post.metadata.embeds)),
             priority: post.metadata.priority.as_ref().map(|p| p.priority.clone()).unwrap_or_default(),
             requested_ack: post.metadata.priority.as_ref().is_some_and(|p| p.requested_ack),
             acks: post.metadata.acknowledgements.iter().filter(|a| a.acknowledged_at > 0).map(|a| a.user_id.clone()).collect(),
@@ -427,7 +433,12 @@ impl MessagePane {
                     div()
                         .when(grouped, |this| this.invisible().group_hover("post", |s| s.visible()))
                         .when(grouped && !d.compact && vm.lock != LockMark::None, |this| this.pr(px(2.)))
-                        .child(SharedString::from(time::clock_as(vm.create_at, d.clock24))),
+                        // Without AM/PM in the avatar column, where "12:01 PM" doesn't fit.
+                        .child(SharedString::from(if grouped && !d.compact {
+                            time::clock_short_as(vm.create_at, d.clock24)
+                        } else {
+                            time::clock_as(vm.create_at, d.clock24)
+                        })),
                 )
                 .when_some(lock_mark_sized(&vm.lock, 11.).filter(|_| grouped && !d.compact), |this, lock| {
                     this.child(
@@ -1004,7 +1015,7 @@ impl MessagePane {
             return div().text_size(size).line_height(size + px(3.)).child(SharedString::from(unicode)).into_any_element();
         }
         match super::pane::custom_emoji_path(&self.session, name, cx) {
-            Some(path) => img(path).size(size + px(2.)).object_fit(ObjectFit::Contain).into_any_element(),
+            Some(path) => img(path).id(SharedString::from(format!("emoji-{name}"))).size(size + px(2.)).object_fit(ObjectFit::Contain).into_any_element(),
             None => div().text_size(px(metrics::SMALL_FONT)).child(SharedString::from(format!(":{name}:"))).into_any_element(),
         }
     }
@@ -1383,6 +1394,11 @@ fn post_menu(
         );
     }
     menu
+}
+
+/// An image embed for `url`, like the server's.
+fn image_embed(url: &str) -> Embed {
+    serde_json::from_value(serde_json::json!({ "type": "image", "url": url })).unwrap_or_default()
 }
 
 /// True when `text` is nothing but one http(s) URL that the server turned into an image embed.
