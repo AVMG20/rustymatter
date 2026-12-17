@@ -16,6 +16,13 @@ pub(super) struct Outgoing {
     pub tries: u32,
 }
 
+/// A post shown before encryption finished (`PostEntry::unsealed`): how to run `prepare` again on
+/// Retry. Kept in memory only, never in `outgoing` (which holds sendable posts).
+pub(super) struct Unsealed {
+    pub prepare: PrepareFn,
+    pub running: bool,
+}
+
 pub(super) struct Upload {
     pub draft: DraftKey,
     pub cancel: Arc<AtomicBool>,
@@ -45,7 +52,12 @@ pub(super) struct Runtime {
     pub typing_timer: Option<Task<()>>,
     pub outbox: VecDeque<Id>,
     pub outgoing: HashMap<Id, Outgoing>,
-    pub sending: bool,
+    /// Pending id of the `create_post` request under way.
+    pub sending: Option<Id>,
+    pub unsealed: HashMap<Id, Unsealed>,
+    /// Generation of each pending post's send timer (`SEND_TIMEOUT_MS`); a retry restarts it.
+    pub send_timers: HashMap<Id, u64>,
+    pub send_timer_seq: u64,
     pub uploads: HashMap<String, Upload>,
     pub upload_seq: u64,
     pub dirty_drafts: HashSet<DraftKey>,
@@ -96,7 +108,10 @@ impl Runtime {
             typing_timer: None,
             outbox: VecDeque::new(),
             outgoing: HashMap::new(),
-            sending: false,
+            sending: None,
+            unsealed: HashMap::new(),
+            send_timers: HashMap::new(),
+            send_timer_seq: 0,
             uploads: HashMap::new(),
             upload_seq: 0,
             dirty_drafts: HashSet::new(),
@@ -135,7 +150,7 @@ pub(super) fn restore_timeline(state: &mut ServerState, channel_id: &str, mut po
         last = last.max(p.update_at);
         order.push(p.id.clone());
         let id = p.id.clone();
-        state.posts.insert(id, PostEntry { post: p, state: SendState::Sent, revealed });
+        state.posts.insert(id, PostEntry { post: p, state: SendState::Sent, revealed, unsealed: false });
     }
     let tl = state.timelines.entry(channel_id.to_string()).or_default();
     tl.order = order;

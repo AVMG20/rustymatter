@@ -100,9 +100,17 @@ See `mod.rs` / `actions.rs` / `media.rs`; highlights:
   (debounced view call). Server counts that say otherwise (sync, stale cache) are corrected the same way. After "Mark as
   unread" the channel stays unread until it is left. `set_viewing_scrolled_up(bool)`: the list left the bottom (new posts
   stay unread) / came back (marks read). Notifications are suppressed for the viewed conversation.
-- `send_post`: pending post (`{me}:{now}` id) appended at once, sent through an ordered outbox; network errors keep it
-  pending and retry on reconnect (3 tries) → `SendState::Failed(reason)`; `retry_post` / `discard_failed`. If the timeline
-  is a window into the past, sending jumps to the live end.
+- `send_post`: pending post (`{me}:{now}` id) appended at once, sent through an ordered outbox; a network error shows it
+  as failed ("You're offline") but keeps it queued, sent on reconnect (3 tries); other errors → `SendState::Failed(reason)`; `retry_post` / `discard_failed`. If the timeline
+  is a window into the past, sending jumps to the live end. A send the server hasn't confirmed 30 s after Enter (`store::SEND_TIMEOUT_MS`) shows as failed
+  ("Not sent yet", `store::NOT_SENT_YET`) with Retry/Delete; a request still under way turns it into a normal post. Retry
+  never sends twice: it waits for a request under way, and the server dedupes on `pending_post_id`.
+- `send_post_prepared(new, previews, encrypted, prepare)`: encrypted conversations. The post shows at once with what was
+  typed (held attachments as cards, the lock when `encrypted`) and is `PostEntry::unsealed`: it keeps its outbox place
+  (later posts of the conversation wait) but `ServerState::sendable` refuses it, so the outbox, retry and reconnect can
+  never send the plaintext. When `prepare` succeeds, `seal_pending` swaps in the sealed message/props/file ids under the
+  same pending id and it is queued; when it fails the post shows "Couldn't encrypt: …" and Retry runs `prepare` again.
+  Pending posts are never written to the cache.
 - `upload(draft, source)` → client id; the file appears in `state.drafts[draft].files`
   (`Queued → Uploading{sent,total} → Done(FileInfo) | Failed`), ~50 progress events per file; `cancel_upload(client_id)`
   removes it. Files over `MaxFileSize` fail immediately. Find your file by client id, not by index.

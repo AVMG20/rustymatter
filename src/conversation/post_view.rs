@@ -131,6 +131,8 @@ struct PostVm {
     pinned: bool,
     saved: bool,
     pending: bool,
+    /// Sending (muted), sent or failed: how the body looks.
+    look: SendLook,
     failed: Option<String>,
     ephemeral: bool,
     deleted: bool,
@@ -251,6 +253,7 @@ impl MessagePane {
             pinned: post.is_pinned,
             saved: state.is_saved(id),
             pending: entry.is_pending(),
+            look: send_look(entry),
             failed: match &entry.state {
                 crate::session::SendState::Failed(reason) => Some(reason.clone()),
                 _ => None,
@@ -360,21 +363,24 @@ impl MessagePane {
                 let md = markdown_view::render(&doc, &r, jumbo, cx);
                 // Text size (Settings → Appearance); large emoji keep their own size.
                 let md = if doc.jumbo && jumbo.is_some() { md } else { md.text_size(px(d.font)).line_height(px(d.line)) };
+                // While sending, the text is muted; only the colour changes once it is sent.
+                let md = md.when(vm.look == SendLook::Sending, |md| md.text_color(color(palette::MUTED)));
                 body = body.child(md);
                 if !doc.images.is_empty() && settings(cx).show_inline_images {
-                    body = body.child(self.render_inline_images(id, &doc.images, window, cx));
+                    body = body.child(dimmed(vm.look, self.render_inline_images(id, &doc.images, window, cx)));
                 }
             } else if vm.edit_at > 0 {
                 body = body.child(self.edited_marker(id, vm.edit_at, cx));
             }
             if !vm.files.is_empty() {
-                body = body.child(self.render_files(id, &vm.files, &vm.files_view, window, cx));
+                body = body.child(dimmed(vm.look, self.render_files(id, &vm.files, &vm.files_view, window, cx)));
             }
             if let Some(attachments) = &vm.attachments {
-                body = body.children(self.render_slack_attachments(id, ix, attachments, cx));
+                body = body.children(self.render_slack_attachments(id, ix, attachments, cx).into_iter().map(|a| dimmed(vm.look, a)));
             }
             if !vm.embeds.is_empty() && !self.collapsed_previews.contains(id) && settings(cx).show_link_previews {
-                body = body.children(self.render_embeds(id, ix, &vm.embeds, vm.attachments.is_some(), window, cx));
+                let embeds = self.render_embeds(id, ix, &vm.embeds, vm.attachments.is_some(), window, cx);
+                body = body.children(embeds.into_iter().map(|e| dimmed(vm.look, e)));
             }
         }
         if let Some(reason) = &vm.failed {
@@ -497,7 +503,6 @@ impl MessagePane {
             // row physically under the pointer.
             .when(!highlight && row_active, |this| this.bg(color(palette::HOVER).opacity(0.45)))
             .when(selected, |this| this.bg(color(palette::HOVER).opacity(0.7)).border_color(color(palette::ACCENT)))
-            .when(vm.pending, |this| this.opacity(0.6))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.row_hover(&hover_id, *hovered, cx)))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 if event.modifiers().alt {
@@ -867,23 +872,41 @@ impl MessagePane {
         let link = |label: &'static str| {
             div().id(label).cursor_pointer().text_color(color(palette::LINK)).hover(|s| s.underline()).child(label)
         };
-        let reason: SharedString = if reason.is_empty() { "Failed to send".into() } else { format!("Failed to send — {reason}").into() };
+        let reason: SharedString = if reason.is_empty() {
+            "Failed to send".into()
+        } else if reason == crate::session::store::NOT_SENT_YET || reason.starts_with("Couldn't") {
+            reason.to_string().into()
+        } else {
+            format!("Failed to send — {reason}").into()
+        };
+        // The reason and the links wrap next to the icon, so a long reason never pushes Retry and
+        // Delete out of view.
+        let line = px(18.);
         div()
             .flex()
-            .items_center()
+            .items_start()
             .gap(px(6.))
             .text_size(px(metrics::SMALL_FONT + 1.))
+            .line_height(line)
             .text_color(color(palette::DANGER))
-            .child(icon(Ic::Alert).with_size(px(13.)))
-            .child(reason)
-            .child("·")
-            .child(link("Retry").on_click(cx.listener(move |this, _, _, cx| {
-                this.session.update(cx, |s, cx| s.retry_post(&retry_id, cx));
-            })))
-            .child("·")
-            .child(link("Delete").on_click(cx.listener(move |this, _, _, cx| {
-                this.session.update(cx, |s, cx| s.discard_failed(&discard_id, cx));
-            })))
+            .child(div().flex_none().h(line).flex().items_center().child(icon(Ic::Alert).with_size(px(13.))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(6.))
+                    .child(div().min_w_0().child(reason))
+                    .child("·")
+                    .child(link("Retry").on_click(cx.listener(move |this, _, _, cx| {
+                        this.session.update(cx, |s, cx| s.retry_post(&retry_id, cx));
+                    })))
+                    .child("·")
+                    .child(link("Delete").on_click(cx.listener(move |this, _, _, cx| {
+                        this.session.update(cx, |s, cx| s.discard_failed(&discard_id, cx));
+                    }))),
+            )
             .into_any_element()
     }
 
@@ -1138,13 +1161,38 @@ fn priority_label(priority: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// How a post's body looks while it is sent: muted text and slightly dimmed media while
+/// sending, normal once the server has it, normal with the red failure line when it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendLook {
+    Sending,
+    Sent,
+    Failed,
+}
+
+pub(super) fn send_look(entry: &crate::session::PostEntry) -> SendLook {
+    match entry.state {
+        crate::session::SendState::Sent => SendLook::Sent,
+        crate::session::SendState::Pending => SendLook::Sending,
+        crate::session::SendState::Failed(_) => SendLook::Failed,
+    }
+}
+
+/// Media of a post (attachments, embeds): slightly dimmed while sending. Always wrapped, so the
+/// switch to sent changes only the opacity, never the layout.
+fn dimmed(look: SendLook, media: AnyElement) -> AnyElement {
+    div().opacity(if look == SendLook::Sending { 0.7 } else { 1.0 }).child(media).into_any_element()
+}
+
 /// The attachments a row shows, and how. An encrypted post shows its decrypted attachments with
 /// a lock badge; while it is shown in its encrypted form (or can't be read here) it shows what
 /// the server stores instead: one "Encrypted file" blob per attachment, like Mattermost does.
 fn post_files(entry: &crate::session::PostEntry, lock: &LockMark) -> (Vec<FileInfo>, super::media::FilesView) {
     use super::media::FilesView;
     let post = &entry.post;
-    if !post.is_encrypted() {
+    // A post still being encrypted shows its attachments as the sealed post will (lock badge).
+    let to_be_sealed = entry.unsealed && matches!(entry.revealed, Some(Revealed::Text { .. }));
+    if !post.is_encrypted() && !to_be_sealed {
         return (entry.files().to_vec(), FilesView::Plain);
     }
     match &entry.revealed {
@@ -1438,5 +1486,38 @@ mod thread_summary_tests {
         assert_eq!(s.replies, 2);
         assert_eq!(s.last_reply_at, 20);
         assert_eq!(s.participants, vec!["cy".to_string(), "bob".to_string()]);
+    }
+
+    /// Sending looks muted, the server's answer makes it look sent (same row), an error or the
+    /// 30 s timeout makes it look failed, and a late success still makes it sent.
+    #[test]
+    fn send_look_follows_the_send() {
+        use super::{SendLook, send_look};
+        use crate::session::{Revealed, SendState, ServerInfo, Trust, store::{NOT_SENT_YET, SEND_TIMEOUT_MS}};
+        let mut s = ServerState::new(ServerInfo { id: "s".into(), url: "http://x".into(), user_id: "me".into(), ..Default::default() });
+        let pending = |id: &str| Post { id: id.into(), pending_post_id: id.into(), channel_id: "c".into(), user_id: "me".into(), create_at: 5, message: "hi".into(), ..Default::default() };
+
+        // Plain send: sending until the server answers, then sent.
+        s.add_pending(pending("me:1"));
+        assert_eq!(send_look(s.post("me:1").unwrap()), SendLook::Sending);
+        s.receive_post(Post { id: "real1".into(), ..pending("me:1") });
+        assert_eq!(send_look(s.post("real1").unwrap()), SendLook::Sent);
+
+        // Encrypted send: sending while unsealed and while its request runs.
+        let revealed = Revealed::Text { text: "hi".into(), files: Vec::new(), verified: Trust::Verified };
+        s.add_unsealed(pending("me:2"), Some(revealed));
+        assert_eq!(send_look(s.post("me:2").unwrap()), SendLook::Sending);
+        // `prepare` failed: red.
+        s.set_send_state("me:2", SendState::Failed("Couldn't encrypt: no keys".into()));
+        assert_eq!(send_look(s.post("me:2").unwrap()), SendLook::Failed);
+
+        // Not confirmed after the timeout (30 s): red, and sent if it succeeds after all.
+        assert_eq!(SEND_TIMEOUT_MS, 30_000);
+        s.add_pending(pending("me:3"));
+        s.expire_pending("me:3");
+        assert_eq!(s.post("me:3").unwrap().state, SendState::Failed(NOT_SENT_YET.into()));
+        assert_eq!(send_look(s.post("me:3").unwrap()), SendLook::Failed);
+        s.receive_post(Post { id: "real3".into(), ..pending("me:3") });
+        assert_eq!(send_look(s.post("real3").unwrap()), SendLook::Sent);
     }
 }

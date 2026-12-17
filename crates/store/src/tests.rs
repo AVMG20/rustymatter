@@ -318,3 +318,148 @@ fn local_nickname_wins_over_name_format() {
     assert_eq!(s.display_name("u3"), "cleo");
     assert!(!s.set_local_nickname("u3", ""));
 }
+
+fn loaded_dm(s: &mut ServerState) {
+    let mut list = PostList::default();
+    let p = post("old", "d1", "u2", 10);
+    list.order.push(p.id.clone());
+    list.posts.insert(p.id.clone(), p);
+    s.apply_page("d1", &list, Page::Latest, 60);
+}
+
+fn unsealed(s: &mut ServerState, id: &str, channel: &str, text: &str) {
+    let mut p = post(id, channel, "me", 100);
+    p.pending_post_id = id.into();
+    p.message = text.into();
+    let revealed = Revealed::Text { text: text.into(), files: Vec::new(), verified: Trust::Verified };
+    s.add_unsealed(p, Some(revealed));
+}
+
+fn sealed_props() -> JsonMap {
+    let mut props = JsonMap::new();
+    props.insert(E2EE_PROP.into(), serde_json::Value::String("envelope".into()));
+    props
+}
+
+#[test]
+fn unsealed_post_is_never_sendable() {
+    let mut s = state();
+    loaded_dm(&mut s);
+    unsealed(&mut s, "me:1", "d1", "secret words");
+    let e = s.post("me:1").unwrap();
+    assert!(e.unsealed && e.is_pending());
+    assert_eq!(s.timeline("d1").unwrap().order.last().unwrap(), "me:1");
+    // Shown with its plaintext and the lock, but the outbox can't take it.
+    assert_eq!(e.text(), "secret words");
+    assert!(s.sendable("me:1").is_none());
+    let outbox: Vec<Id> = vec!["me:1".into()];
+    assert_eq!(s.next_in_outbox(&outbox), None);
+    // Failed or retried, it stays unsendable until it is sealed.
+    s.set_send_state("me:1", SendState::Failed("Couldn't encrypt: no keys".into()));
+    assert!(s.sendable("me:1").is_none());
+    s.set_send_state("me:1", SendState::Pending);
+    assert!(s.sendable("me:1").is_none());
+    assert!(s.expire_pending("me:1").len() > 0);
+    assert!(s.sendable("me:1").is_none());
+    // Sealing twice can't happen; a missing id is ignored.
+    assert!(s.seal_pending("nope", "x".into(), JsonMap::new(), Vec::new()).is_empty());
+}
+
+#[test]
+fn unsealed_holds_back_its_channel_only() {
+    let mut s = state();
+    loaded_dm(&mut s);
+    unsealed(&mut s, "me:1", "d1", "first");
+    let mut second = post("me:2", "d1", "me", 101);
+    second.pending_post_id = "me:2".into();
+    s.add_pending(second);
+    let mut other = post("me:3", "c1", "me", 102);
+    other.pending_post_id = "me:3".into();
+    s.add_pending(other);
+    let outbox: Vec<Id> = vec!["me:1".into(), "me:2".into(), "me:3".into()];
+    // me:2 waits for me:1 (same conversation); me:3 in another channel goes ahead.
+    assert_eq!(s.next_in_outbox(&outbox), Some(2));
+    s.seal_pending("me:1", "(encrypted)".into(), sealed_props(), Vec::new());
+    assert_eq!(s.next_in_outbox(&outbox), Some(0));
+    // A stale id (discarded post) is handed out so the caller drops it.
+    let stale: Vec<Id> = vec!["gone".into(), "me:2".into()];
+    assert_eq!(s.next_in_outbox(&stale), Some(0));
+}
+
+#[test]
+fn sealing_replaces_content_and_keeps_pending_id() {
+    let mut s = state();
+    loaded_dm(&mut s);
+    unsealed(&mut s, "me:1", "d1", "secret words");
+    let out = s.seal_pending("me:1", "(encrypted)".into(), sealed_props(), vec!["blob1".into()]);
+    assert!(out.contains(&Change::Posts { channel_id: "d1".into(), change: PostsChange::Updated("me:1".into()) }));
+    let e = s.post("me:1").unwrap();
+    assert!(!e.unsealed && e.is_pending());
+    assert_eq!(e.post.id, "me:1");
+    assert_eq!(e.post.pending_post_id, "me:1");
+    assert_eq!(e.post.message, "(encrypted)");
+    assert!(e.post.is_encrypted());
+    assert_eq!(e.post.file_ids, vec!["blob1".to_string()]);
+    // Still shows what I typed, now from the sealed post.
+    assert_eq!(e.text(), "secret words");
+    let sent = s.sendable("me:1").unwrap();
+    assert!(!sent.message.contains("secret"));
+    assert!(sent.props.get(E2EE_PROP).is_some());
+
+    // The server echo re-keys it by pending_post_id and keeps the revealed text.
+    let mut real = post("real1", "d1", "me", 105);
+    real.pending_post_id = "me:1".into();
+    real.message = "(encrypted)".into();
+    real.props = sealed_props();
+    s.receive_post(real);
+    assert!(s.post("me:1").is_none());
+    let e = s.post("real1").unwrap();
+    assert_eq!(e.state, SendState::Sent);
+    assert_eq!(e.text(), "secret words");
+    assert_eq!(s.timeline("d1").unwrap().order.last().unwrap(), "real1");
+}
+
+#[test]
+fn sealing_to_plain_drops_the_optimistic_reveal() {
+    let mut s = state();
+    loaded_dm(&mut s);
+    unsealed(&mut s, "me:1", "d1", "hello");
+    // `prepare` decided this conversation is not encrypted: the post goes as it is.
+    s.seal_pending("me:1", "hello".into(), JsonMap::new(), Vec::new());
+    let e = s.post("me:1").unwrap();
+    assert!(e.revealed.is_none() && !e.unsealed);
+    assert_eq!(s.sendable("me:1").unwrap().message, "hello");
+}
+
+#[test]
+fn failed_prepare_and_send_timeout() {
+    let mut s = state();
+    loaded_dm(&mut s);
+    unsealed(&mut s, "me:1", "d1", "secret words");
+    s.set_send_state("me:1", SendState::Failed("Couldn't encrypt: Bruno has no keys".into()));
+    let e = s.post("me:1").unwrap();
+    assert!(e.is_failed() && e.unsealed);
+    assert_eq!(e.text(), "secret words");
+    // An already failed post doesn't get the timeout reason on top.
+    assert!(s.expire_pending("me:1").is_empty());
+    assert_eq!(s.post("me:1").unwrap().state, SendState::Failed("Couldn't encrypt: Bruno has no keys".into()));
+    assert!(s.drop_post("me:1").len() > 0);
+    assert!(s.post("me:1").is_none());
+
+    // A plain send still unconfirmed after the timeout (30 s) turns red, then succeeds.
+    assert_eq!(SEND_TIMEOUT_MS, 30_000);
+    let mut p = post("me:2", "d1", "me", 110);
+    p.pending_post_id = "me:2".into();
+    s.add_pending(p);
+    let out = s.expire_pending("me:2");
+    assert!(out.contains(&Change::Posts { channel_id: "d1".into(), change: PostsChange::Updated("me:2".into()) }));
+    assert_eq!(s.post("me:2").unwrap().state, SendState::Failed(NOT_SENT_YET.into()));
+    assert!(s.sendable("me:2").is_some(), "a timed-out post can still go out");
+    let mut real = post("real2", "d1", "me", 111);
+    real.pending_post_id = "me:2".into();
+    s.receive_post(real);
+    assert!(s.post("me:2").is_none());
+    assert_eq!(s.post("real2").unwrap().state, SendState::Sent);
+    // The timer firing afterwards changes nothing.
+    assert!(s.expire_pending("me:2").is_empty());
+}

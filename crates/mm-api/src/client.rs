@@ -250,6 +250,7 @@ impl Client {
         payload: Payload<'_>,
         transfer: bool,
     ) -> ApiResult<http::Response<ureq::Body>> {
+        dev_faults::apply(&self.inner.base_url, method, path)?;
         let agent = if transfer { &self.inner.transfer_agent } else { &self.inner.agent };
         let mut builder = http::Request::builder().method(method).uri(self.url(path));
         if let Some(t) = &self.token {
@@ -1505,5 +1506,62 @@ mod external_fetch_tests {
         assert_eq!(resolve_location("https://a.example.test/p", "//b.example.test/x").as_deref(), Some("https://b.example.test/x"));
         assert_eq!(resolve_location("https://a.example.test/", "http://127.0.0.1/").as_deref(), Some("http://127.0.0.1/"));
         assert_eq!(host_of("https://user@[::1]:8080/x"), Some("::1"));
+    }
+}
+
+/// Fault injection for testing against a local development server only (never applies to any
+/// other server). `RUSTYMATTER_DEV_FAULTS=<file>`: while that file exists, each of its lines
+/// `fail <METHOD|*> <path prefix>` or `delay <ms> <METHOD|*> <path prefix>` (path below
+/// `/api/v4`) makes matching requests fail as if offline or wait first.
+mod dev_faults {
+    use super::{ApiError, ApiResult};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    fn file() -> Option<&'static PathBuf> {
+        static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        FILE.get_or_init(|| std::env::var_os("RUSTYMATTER_DEV_FAULTS").filter(|v| !v.is_empty()).map(PathBuf::from)).as_ref()
+    }
+
+    fn local(base_url: &str) -> bool {
+        let host = base_url.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("");
+        matches!(host, "127.0.0.1" | "localhost")
+    }
+
+    pub(super) fn apply(base_url: &str, method: &str, path: &str) -> ApiResult<()> {
+        let Some(file) = file() else { return Ok(()) };
+        if !local(base_url) {
+            return Ok(());
+        }
+        let Ok(rules) = std::fs::read_to_string(file) else { return Ok(()) };
+        for line in rules.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let (delay, rest) = match words.as_slice() {
+                ["fail", rest @ ..] => (None, rest),
+                ["delay", ms, rest @ ..] => (ms.parse::<u64>().ok(), rest),
+                _ => continue,
+            };
+            let [m, prefix] = rest else { continue };
+            if (*m != "*" && !m.eq_ignore_ascii_case(method)) || !path.starts_with(prefix) {
+                continue;
+            }
+            match delay {
+                Some(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                None => return Err(ApiError::Network(format!("dev fault: {method} {path} blocked"))),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn only_local_servers() {
+            assert!(super::local("http://127.0.0.1:8065"));
+            assert!(super::local("http://localhost:8065"));
+            assert!(!super::local("https://chat.example.com"));
+            assert!(!super::local("https://127.0.0.1.example.com"));
+        }
     }
 }

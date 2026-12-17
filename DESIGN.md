@@ -183,6 +183,7 @@ impl Session {
     pub fn load_threads(&mut self, team_id, unread_only: bool, cx);
     // posting
     pub fn send_post(&mut self, new: NewPost, cx);                 // NewPost { channel_id, root_id, message, file_ids, props: Map, } optimistic pending post; slash commands are routed to execute_command
+    pub fn send_post_prepared(&mut self, new: NewPost, previews: Vec<FileInfo>, encrypted: bool, prepare: PrepareFn, cx); // shown at once, unsealed (never sent) until `prepare` succeeds
     pub fn retry_post(&mut self, pending_id, cx);   pub fn discard_failed(&mut self, pending_id, cx);
     pub fn edit_post(&mut self, post_id, message: String, cx);     pub fn delete_post(&mut self, post_id, cx);
     pub fn react(&mut self, post_id, emoji: &str, add: bool, cx);  pub fn pin(&mut self, post_id, pinned: bool, cx);  pub fn save_post(&mut self, post_id, saved: bool, cx);
@@ -387,7 +388,9 @@ searchable server-side; note this in the empty state of a DM search (local decry
   unread (U), Forward-as-quote, Remind (skip), Delete (⌫, confirm; ⇧ skips confirm). Right-click = the same menu
   plus context items for links/images (Copy link address, Copy image, Save image as…, Open in browser).
   Single-key shortcuts act on the hovered/keyboard-selected message when the composer is empty or unfocused.
-- **States:** pending (60 % opacity), failed (red "Failed to send · Retry · Delete"), edited, deleted
+- **States:** sending (shown at Enter, also while an encrypted message is being sealed: muted text, media slightly
+  dimmed; only the colour changes once the server confirms it), failed (red "Failed to send · Retry · Delete" on an
+  error or "Couldn't encrypt: …"; "Not sent yet" when still unconfirmed 30 s after Enter), edited, deleted
   (removed; in threads the root shows "(message deleted)"), ephemeral ("Only visible to you" tag, dismiss).
 - **System messages** (join/leave/add/remove, header/purpose/display-name change, channel archived,
   `system_*` types): compact muted single line with small icon, combined ("A, B and 3 others joined").
@@ -532,8 +535,8 @@ searchable server-side; note this in the empty state of a DM search (local decry
   unreads/preferences/categories, statuses for visible users, and for every loaded timeline
   `posts?since={last update}` (if >1 000 changes or >1 h gap for a non-visible channel: drop the timeline
   and reload on demand); refetch open thread; followed threads list.
-- Offline: banner in the sidebar strip; composer still accepts sends → queued as pending posts and sent in
-  order on reconnect (failed after 3 tries → manual retry). Edits/reactions fail fast with a toast.
+- Offline: banner in the sidebar strip; composer still accepts sends → shown as failed ("You're offline")
+  but kept queued and sent in order on reconnect (after 3 failed tries only by Retry). Edits/reactions fail fast with a toast.
 - Rate limits (`429`): honour `X-Ratelimit-Reset`; batch user/status fetches (≤100 ids per call).
 
 ### 5.12 Settings (⌘,)

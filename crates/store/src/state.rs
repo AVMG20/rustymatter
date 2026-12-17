@@ -87,6 +87,13 @@ pub enum SendState {
     Failed(String),
 }
 
+/// `SendState::Failed` reason of a post the server still hasn't confirmed [`SEND_TIMEOUT_MS`]
+/// after Enter. Its request may still be under way: it turns into a normal post when it succeeds.
+pub const NOT_SENT_YET: &str = "Not sent yet";
+/// How long a send (encryption plus request) may stay unconfirmed before it shows as failed
+/// ([`NOT_SENT_YET`]). Until then it shows as sending (muted); errors fail it at once.
+pub const SEND_TIMEOUT_MS: u64 = 30_000;
+
 /// How much the sender of a decrypted post is trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Trust {
@@ -149,11 +156,15 @@ pub struct PostEntry {
     pub post: Post,
     pub state: SendState,
     pub revealed: Option<Revealed>,
+    /// My optimistic post whose `post` still holds what I typed, before encryption (`prepare`)
+    /// finished. It must never be sent as it is: only [`ServerState::seal_pending`] clears this,
+    /// and [`ServerState::sendable`] refuses it.
+    pub unsealed: bool,
 }
 
 impl PostEntry {
     pub fn sent(post: Post) -> Self {
-        Self { post, state: SendState::Sent, revealed: None }
+        Self { post, state: SendState::Sent, revealed: None, unsealed: false }
     }
     /// Revealed text for E2EE posts, else the message.
     /// The text to show: the decrypted text of an E2EE post, "Encrypted message" while it is

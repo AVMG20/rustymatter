@@ -89,6 +89,10 @@ pub struct NewPost {
     pub props: models::JsonMap,
 }
 
+/// Turns a typed post into what is sent (`EncryptionControl::prepare`: sealed, or plain where the
+/// conversation isn't encrypted). Called again when the user retries a post whose `prepare` failed.
+pub type PrepareFn = std::rc::Rc<dyn Fn(&mut App) -> Task<anyhow::Result<NewPost>>>;
+
 #[derive(Debug, Clone)]
 pub enum UploadSource {
     Path(PathBuf),

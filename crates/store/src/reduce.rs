@@ -643,6 +643,67 @@ impl ServerState {
         out
     }
 
+    /// My optimistic post that still has to go through encryption: shown at once (with
+    /// `revealed` as what the conversation will show once it is sealed), queued nowhere until
+    /// [`Self::seal_pending`] replaces its content.
+    pub fn add_unsealed(&mut self, post: Post, revealed: Option<Revealed>) -> Vec<Change> {
+        let id = post.id.clone();
+        let out = self.add_pending(post);
+        if let Some(e) = self.posts.get_mut(&id) {
+            e.unsealed = true;
+            e.revealed = revealed;
+        }
+        out
+    }
+
+    /// Encryption of an unsealed post finished: its content becomes what `prepare` returned
+    /// (`message`, `props`, `file_ids`), under the same pending id. An encrypted result keeps the
+    /// optimistic plaintext as its revealed text; a plain one drops it.
+    pub fn seal_pending(&mut self, pending_id: &str, message: String, props: JsonMap, file_ids: Vec<Id>) -> Vec<Change> {
+        let Some(e) = self.posts.get_mut(pending_id).filter(|e| e.unsealed) else { return Vec::new() };
+        e.post.message = message;
+        e.post.props = props;
+        e.post.file_ids = file_ids;
+        if e.post.is_encrypted() {
+            // Only the revealed attachments (local cards until the reveal) are shown.
+            e.post.metadata.files.clear();
+        } else {
+            e.revealed = None;
+        }
+        e.unsealed = false;
+        self.updated_post_changes(pending_id)
+    }
+
+    /// The post to hand to `create_post` for a queued pending id, or `None` when it must not be
+    /// sent: gone, already sent, or still unsealed (holding plaintext meant to be encrypted).
+    pub fn sendable(&self, pending_id: &str) -> Option<&Post> {
+        self.posts.get(pending_id).filter(|e| !e.unsealed && e.state != SendState::Sent).map(|e| &e.post)
+    }
+
+    /// Index of the next outbox entry to take: a sendable post or a stale id (gone, to drop). An
+    /// unsealed post keeps its place and holds back later posts of its channel, so a
+    /// conversation's messages go out in the order they were typed.
+    pub fn next_in_outbox<'a>(&self, outbox: impl IntoIterator<Item = &'a Id>) -> Option<usize> {
+        let mut held: HashSet<&str> = HashSet::new();
+        for (ix, id) in outbox.into_iter().enumerate() {
+            let Some(e) = self.posts.get(id) else { return Some(ix) };
+            if e.unsealed {
+                held.insert(e.post.channel_id.as_str());
+            } else if !held.contains(e.post.channel_id.as_str()) {
+                return Some(ix);
+            }
+        }
+        None
+    }
+
+    /// A send that is still pending after [`SEND_TIMEOUT_MS`] shows as failed ([`NOT_SENT_YET`]).
+    pub fn expire_pending(&mut self, pending_id: &str) -> Vec<Change> {
+        if !self.posts.get(pending_id).is_some_and(|e| e.is_pending()) {
+            return Vec::new();
+        }
+        self.set_send_state(pending_id, SendState::Failed(NOT_SENT_YET.to_string()))
+    }
+
     pub fn set_send_state(&mut self, pending_id: &str, state: SendState) -> Vec<Change> {
         let Some(e) = self.posts.get_mut(pending_id) else { return Vec::new() };
         e.state = state;

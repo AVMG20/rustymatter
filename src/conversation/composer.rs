@@ -20,7 +20,8 @@ use super::*;
 use super::layout as L;
 use super::lightbox::LightboxImage;
 use crate::session::{
-    ChannelType, Draft, DraftKey, Id, ImageKey, NewPost, PendingFile, Presence, Session, SessionEvent, UploadSource, UploadState,
+    ChannelType, Draft, DraftKey, FileInfo, Id, ImageKey, NewPost, PendingFile, PrepareFn, Presence, Session, SessionEvent, UploadSource,
+    UploadState,
 };
 use crate::theme::{color, metrics, palette};
 use crate::ui::{self, Ic, icon, time};
@@ -725,7 +726,7 @@ impl Composer {
             }
             if word == "shrug" {
                 let message = if rest.is_empty() { "¯\\\\\\_(ツ)\\_/¯".to_string() } else { format!("{rest} ¯\\\\\\_(ツ)\\_/¯") };
-                self.dispatch(NewPost { channel_id: self.channel_id.clone(), root_id, message, ..Default::default() }, window, cx);
+                self.dispatch(NewPost { channel_id: self.channel_id.clone(), root_id, message, ..Default::default() }, cx);
             } else if self.local_command(word, &rest, cx) {
                 // handled
             } else if !rest.is_empty() && !command_args_are_safe(word) && super::encryption::likely_encrypted(&self.channel_id, cx) {
@@ -750,13 +751,13 @@ impl Composer {
         let file_ids: Vec<Id> = uploads.iter().filter_map(|f| f.file_id().map(str::to_string)).collect();
         super::recent_emoji::remember_sent(&self.session, &message, cx);
         let new = NewPost { channel_id: self.channel_id.clone(), root_id, message, file_ids, props: Default::default() };
-        self.dispatch(new, window, cx);
+        self.dispatch(new, cx);
         self.clear(window, cx);
         cx.emit(ComposerEvent::Sent);
     }
 
     /// Sends a GIF URL as its own post (the draft text stays in the field).
-    pub fn send_gif(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn send_gif(&mut self, url: String, _window: &mut Window, cx: &mut Context<Self>) {
         let root_id = if !self.root_id.is_empty() {
             self.root_id.clone()
         } else {
@@ -766,22 +767,7 @@ impl Composer {
                 .unwrap_or_default()
         };
         let new = NewPost { channel_id: self.channel_id.clone(), root_id, message: url, ..Default::default() };
-        match encryption_control(cx).filter(|c| c.must_prepare(&new.channel_id, cx)) {
-            Some(control) => {
-                let task = control.prepare(new, Vec::new(), cx);
-                let session = self.session.clone();
-                cx.spawn_in(window, async move |_, cx| match task.await {
-                    Ok(sealed) => {
-                        session.update(cx, |s, cx| s.send_post(sealed, cx));
-                    }
-                    Err(err) => {
-                        cx.update(|_, cx| ui::toast_error(format!("Couldn't encrypt the GIF: {err:#}"), cx)).ok();
-                    }
-                })
-                .detach();
-            }
-            None => self.session.update(cx, |s, cx| s.send_post(new, cx)),
-        }
+        self.dispatch_with(new, Vec::new(), cx);
         cx.emit(ComposerEvent::Sent);
     }
 
@@ -808,44 +794,38 @@ impl Composer {
         false
     }
 
+    /// Sends `new` with the held-back attachments (see [`Self::dispatch_with`]).
+    fn dispatch(&mut self, new: NewPost, cx: &mut Context<Self>) {
+        let held: Vec<HeldFile> = std::mem::take(&mut self.held);
+        self.dispatch_with(new, held, cx);
+    }
+
     /// Sends `new` through encryption (`prepare`) when the conversation may be encrypted, or
     /// when attachments were held back for it. `prepare` encrypts, sends plain only where plain
-    /// is the conversation's setting, or fails; a failed send puts the text and attachments
-    /// back in the composer.
-    fn dispatch(&mut self, new: NewPost, window: &mut Window, cx: &mut Context<Self>) {
-        let held: Vec<HeldFile> = std::mem::take(&mut self.held);
+    /// is the conversation's setting, or fails. Either way the post shows at once with what was
+    /// typed; it is sent only after `prepare` succeeded, and a failure turns it red with Retry
+    /// (which runs `prepare` again), so the text is never lost.
+    fn dispatch_with(&mut self, new: NewPost, held: Vec<HeldFile>, cx: &mut Context<Self>) {
         let control = encryption_control(cx).filter(|c| !held.is_empty() || c.must_prepare(&new.channel_id, cx));
-        match control {
-            Some(control) => {
-                self.sending = true;
-                let sources = held.iter().map(|h| h.source.clone()).collect();
-                let text = new.message.clone();
-                let task = control.prepare(new, sources, cx);
-                let session = self.session.clone();
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = task.await;
-                    this.update_in(cx, |this, window, cx| {
-                        this.sending = false;
-                        match result {
-                            Ok(sealed) => session.update(cx, |s, cx| s.send_post(sealed, cx)),
-                            Err(err) => {
-                                ui::toast_error(format!("Not sent: {err:#}"), cx);
-                                // Nothing was sent: give the message back unless something new
-                                // was typed meanwhile.
-                                if this.text(cx).trim().is_empty() && this.held.is_empty() {
-                                    this.input.update(cx, |s, cx| s.set_value(text, window, cx));
-                                    this.held = held;
-                                }
-                            }
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-            }
-            None => self.session.update(cx, |s, cx| s.send_post(new, cx)),
-        }
+        let Some(control) = control else {
+            self.session.update(cx, |s, cx| s.send_post(new, cx));
+            return;
+        };
+        let encrypted = control.likely_encrypted(&new.channel_id, cx);
+        let previews: Vec<FileInfo> = held
+            .iter()
+            .map(|h| FileInfo {
+                name: h.name.clone(),
+                extension: h.name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default(),
+                size: h.size,
+                mime_type: held_mime(h),
+                ..FileInfo::default()
+            })
+            .collect();
+        let sources: Vec<UploadSource> = held.into_iter().map(|h| h.source).collect();
+        let typed = new.clone();
+        let prepare: PrepareFn = std::rc::Rc::new(move |cx: &mut App| control.prepare(typed.clone(), sources.clone(), cx));
+        self.session.update(cx, |s, cx| s.send_post_prepared(new, previews, encrypted, prepare, cx));
     }
 
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {

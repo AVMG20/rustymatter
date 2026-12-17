@@ -451,15 +451,54 @@ impl Session {
 
     /// Optimistic send; slash commands (`/cmd`, not `//`) go to `execute_command`.
     pub fn send_post(&mut self, new: NewPost, cx: &mut Cx) {
-        let msg = new.message.trim_start();
-        if msg.starts_with('/') && !msg.starts_with("//") && new.file_ids.is_empty() {
+        if is_command(&new) {
             let text = new.message.clone();
             self.execute_command(&new.channel_id, &new.root_id, text, cx);
             return;
         }
+        let post = self.optimistic_post(&new, Vec::new(), cx);
+        let pending_id = post.id.clone();
+        let changes = self.state.add_pending(post);
+        self.apply(changes, cx);
+        self.queue_sendable(pending_id, new, cx);
+    }
+
+    /// Send that goes through encryption first (`prepare`), shown at once: the post appears with
+    /// what was typed (`previews` as cards for held-back attachments; `encrypted` = shown with the
+    /// lock, as it will look once sealed) and is marked unsealed, so it can't be sent until
+    /// `prepare` succeeded and replaced its content. A failed `prepare` marks it failed; Retry
+    /// runs `prepare` again.
+    pub fn send_post_prepared(&mut self, new: NewPost, previews: Vec<FileInfo>, encrypted: bool, prepare: PrepareFn, cx: &mut Cx) {
+        let mut post = self.optimistic_post(&new, if encrypted { Vec::new() } else { previews.clone() }, cx);
+        let pending_id = post.id.clone();
+        let revealed = encrypted.then(|| {
+            let files = previews.into_iter().map(|f| FileInfo { post_id: pending_id.clone(), ..f }).collect();
+            Revealed::Text { text: new.message.clone(), files, verified: Trust::Verified }
+        });
+        if encrypted {
+            post.metadata.files.clear();
+        }
+        let changes = self.state.add_unsealed(post, revealed);
+        self.apply(changes, cx);
+        // Takes its place in the outbox now (later posts of the conversation wait for it); the
+        // outbox only sends it once it is sealed.
+        self.rt.outbox.push_back(pending_id.clone());
+        self.rt.unsealed.insert(pending_id.clone(), engine::Unsealed { prepare, running: false });
+        self.arm_send_timer(&pending_id, cx);
+        self.run_prepare(&pending_id, cx);
+    }
+
+    /// The pending post for `new` (with my uploaded draft files and `extra_files`), after the
+    /// bookkeeping a send does: divider dropped, channel read, live end loaded.
+    fn optimistic_post(&mut self, new: &NewPost, extra_files: Vec<FileInfo>, cx: &mut Cx) -> Post {
         let now = now_ms();
-        let pending_id = format!("{}:{}", self.state.me, now);
-        let files: Vec<FileInfo> = {
+        let mut pending_id = format!("{}:{}", self.state.me, now);
+        let mut n = 0;
+        while self.state.posts.contains_key(&pending_id) {
+            n += 1;
+            pending_id = format!("{}:{}{n}", self.state.me, now);
+        }
+        let mut files: Vec<FileInfo> = {
             let key = DraftKey { channel_id: new.channel_id.clone(), root_id: new.root_id.clone() };
             let mut infos: Vec<FileInfo> = Vec::new();
             for d in [self.state.drafts.get(&key), self.state.drafts.get(&DraftKey::channel(new.channel_id.clone()))].into_iter().flatten() {
@@ -473,9 +512,10 @@ impl Session {
             }
             infos
         };
+        files.extend(extra_files);
         let post = Post {
             id: pending_id.clone(),
-            pending_post_id: pending_id.clone(),
+            pending_post_id: pending_id,
             create_at: now,
             update_at: now,
             user_id: self.state.me.clone(),
@@ -498,49 +538,160 @@ impl Session {
         if self.state.timeline(&new.channel_id).is_some_and(|t| t.has_newer) {
             self.load_latest(&new.channel_id, cx);
         }
-        let changes = self.state.add_pending(post.clone());
-        self.apply(changes, cx);
+        post
+    }
+
+    /// Queues a sendable pending post (already in state) and starts its send timer.
+    fn queue_sendable(&mut self, pending_id: Id, new: NewPost, cx: &mut Cx) {
         if self.rt.offline {
-            let mut real = post;
-            real.id = format!("local{}", now);
+            let Some(mut real) = self.state.post(&pending_id).map(|e| e.post.clone()) else { return };
+            real.id = format!("local{}", now_ms());
             let changes = self.state.receive_post(real);
             self.apply(changes, cx);
             return;
         }
         self.rt.outgoing.insert(pending_id.clone(), engine::Outgoing { new, tries: 0 });
-        self.rt.outbox.push_back(pending_id);
+        if !self.rt.outbox.contains(&pending_id) {
+            self.rt.outbox.push_back(pending_id.clone());
+        }
+        if !self.rt.send_timers.contains_key(&pending_id) {
+            self.arm_send_timer(&pending_id, cx);
+        }
         self.pump_outbox(cx);
     }
 
-    /// Sends queued posts one at a time, in order.
-    pub(super) fn pump_outbox(&mut self, cx: &mut Cx) {
-        if self.rt.sending || self.rt.offline || self.rt.auth_expired {
+    /// (Re)starts the timer that marks a send still pending after `SEND_TIMEOUT_MS` as failed
+    /// ("Not sent yet"); a request still under way can turn it into a normal post afterwards.
+    fn arm_send_timer(&mut self, pending_id: &Id, cx: &mut Cx) {
+        self.rt.send_timer_seq += 1;
+        let seq = self.rt.send_timer_seq;
+        self.rt.send_timers.insert(pending_id.clone(), seq);
+        let id = pending_id.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(store::SEND_TIMEOUT_MS)).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.rt.send_timers.get(&id) != Some(&seq) {
+                    return;
+                }
+                s.rt.send_timers.remove(&id);
+                let changes = s.state.expire_pending(&id);
+                s.apply(changes, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Runs the `prepare` of an unsealed post (once at a time).
+    fn run_prepare(&mut self, pending_id: &Id, cx: &mut Cx) {
+        let Some(u) = self.rt.unsealed.get_mut(pending_id) else { return };
+        if u.running {
             return;
         }
-        let Some(pending_id) = self.rt.outbox.pop_front() else { return };
-        let Some(entry) = self.state.post(&pending_id).map(|e| e.post.clone()) else {
-            self.rt.outgoing.remove(&pending_id);
+        u.running = true;
+        let prepare = u.prepare.clone();
+        let id = pending_id.clone();
+        // Started from a task, not here: `prepare` reads this session, which is being updated now.
+        cx.spawn(async move |this, cx| {
+            let result = cx.update(|cx| prepare(cx)).await;
+            let _ = this.update(cx, |s, cx| s.prepared(&id, result, cx));
+        })
+        .detach();
+    }
+
+    /// `prepare` of an unsealed post finished.
+    fn prepared(&mut self, pending_id: &Id, result: Result<NewPost>, cx: &mut Cx) {
+        if let Some(u) = self.rt.unsealed.get_mut(pending_id) {
+            u.running = false;
+        }
+        let Some(entry) = self.state.post(pending_id).filter(|e| e.unsealed) else {
+            // Discarded meanwhile.
+            self.rt.unsealed.remove(pending_id);
+            self.rt.outbox.retain(|x| x != pending_id);
+            self.rt.send_timers.remove(pending_id);
             return self.pump_outbox(cx);
         };
-        self.rt.sending = true;
+        let shown_encrypted = entry.revealed.is_some();
+        log::info!("prepare of {pending_id} finished {} ms after the send (ok: {})", now_ms() - entry.post.create_at, result.is_ok());
+        match result {
+            Ok(ready) => {
+                self.rt.unsealed.remove(pending_id);
+                if is_command(&ready) {
+                    // Plain by the conversation's setting and a slash command: run it as one.
+                    self.rt.outbox.retain(|x| x != pending_id);
+                    self.rt.send_timers.remove(pending_id);
+                    let changes = self.state.drop_post(pending_id);
+                    self.apply(changes, cx);
+                    self.execute_command(&ready.channel_id, &ready.root_id, ready.message.clone(), cx);
+                    return self.pump_outbox(cx);
+                }
+                let changes = self.state.seal_pending(pending_id, ready.message.clone(), ready.props.clone(), ready.file_ids.clone());
+                self.apply(changes, cx);
+                if !ready.file_ids.is_empty() && self.state.post(pending_id).is_some_and(|e| e.post.is_encrypted()) {
+                    // Decrypt my own envelope: the attachment cards become the real (decrypted) files.
+                    self.queue_reveal(pending_id.clone(), cx);
+                }
+                self.queue_sendable(pending_id.clone(), ready, cx);
+            }
+            Err(err) => {
+                log::warn!("prepare failed for {pending_id}: {err:#}");
+                self.rt.outbox.retain(|x| x != pending_id);
+                self.rt.send_timers.remove(pending_id);
+                let what = if shown_encrypted { "Couldn't encrypt" } else { "Couldn't send" };
+                let changes = self.state.set_send_state(pending_id, SendState::Failed(format!("{what}: {err:#}")));
+                self.apply(changes, cx);
+                // Later posts of the conversation were waiting for this one.
+                self.pump_outbox(cx);
+            }
+        }
+    }
+
+    /// Sends queued posts one at a time, in order (per conversation). Only posts the store calls
+    /// sendable go out: an unsealed post (plaintext waiting for encryption) never does.
+    pub(super) fn pump_outbox(&mut self, cx: &mut Cx) {
+        if self.rt.sending.is_some() || self.rt.offline || self.rt.auth_expired {
+            return;
+        }
+        let (pending_id, entry) = loop {
+            let Some(ix) = self.state.next_in_outbox(self.rt.outbox.iter()) else { return };
+            let Some(pending_id) = self.rt.outbox.remove(ix) else { return };
+            match self.state.sendable(&pending_id) {
+                Some(post) => break (pending_id, post.clone()),
+                None if self.state.post(&pending_id).is_none() => {
+                    self.rt.outgoing.remove(&pending_id);
+                    self.rt.send_timers.remove(&pending_id);
+                }
+                None => {}
+            }
+        };
+        self.rt.sending = Some(pending_id.clone());
+        let started = now_ms();
         if let Some(o) = self.rt.outgoing.get_mut(&pending_id) {
             o.tries += 1;
         }
         self.call(cx, move |c| c.create_post(&entry), move |s, r, cx| {
-            s.rt.sending = false;
+            s.rt.sending = None;
             match r {
                 Ok(post) => {
+                    log::info!("{pending_id} created on the server in {} ms", now_ms() - started);
                     s.rt.outgoing.remove(&pending_id);
+                    s.rt.send_timers.remove(&pending_id);
+                    s.rt.outbox.retain(|x| *x != pending_id);
                     let changes = s.state.receive_post(post);
                     s.apply(changes, cx);
                 }
                 Err(e) => {
                     let tries = s.rt.outgoing.get(&pending_id).map(|o| o.tries).unwrap_or(3);
                     if e.is_network() && tries < 3 {
-                        // Offline: keep it pending, retried on reconnect.
-                        s.rt.outbox.push_front(pending_id);
+                        // Offline: red at once, but still queued and sent on reconnect.
+                        let changes = s.state.set_send_state(&pending_id, SendState::Failed("You're offline".to_string()));
+                        s.apply(changes, cx);
+                        if !s.rt.outbox.contains(&pending_id) {
+                            s.rt.outbox.push_front(pending_id);
+                        }
                         return;
                     }
+                    s.rt.outbox.retain(|x| *x != pending_id);
+                    s.rt.send_timers.remove(&pending_id);
                     let reason = if e.is_network() { "You're offline".to_string() } else { e.to_string() };
                     let changes = s.state.set_send_state(&pending_id, SendState::Failed(reason));
                     s.apply(changes, cx);
@@ -550,17 +701,28 @@ impl Session {
         });
     }
 
+    /// Retry of a pending or failed post. An unsealed one runs `prepare` again (never the outbox);
+    /// one whose request is still under way only waits for it (same `pending_post_id`, so the
+    /// server never gets it twice).
     pub fn retry_post(&mut self, pending_id: &str, cx: &mut Cx) {
-        if !self.state.post(pending_id).is_some_and(|e| e.is_failed() || e.is_pending()) {
+        let Some(entry) = self.state.post(pending_id).filter(|e| e.is_failed() || e.is_pending()) else { return };
+        let unsealed = entry.unsealed;
+        let pending_id = pending_id.to_string();
+        let changes = self.state.set_send_state(&pending_id, SendState::Pending);
+        self.apply(changes, cx);
+        self.arm_send_timer(&pending_id, cx);
+        if unsealed {
+            if !self.rt.outbox.contains(&pending_id) {
+                self.rt.outbox.push_back(pending_id.clone());
+            }
+            self.run_prepare(&pending_id, cx);
             return;
         }
-        let changes = self.state.set_send_state(pending_id, SendState::Pending);
-        self.apply(changes, cx);
-        if let Some(o) = self.rt.outgoing.get_mut(pending_id) {
+        if let Some(o) = self.rt.outgoing.get_mut(&pending_id) {
             o.tries = 0;
         }
-        if !self.rt.outbox.iter().any(|x| x == pending_id) {
-            self.rt.outbox.push_back(pending_id.to_string());
+        if self.rt.sending.as_ref() != Some(&pending_id) && !self.rt.outbox.contains(&pending_id) {
+            self.rt.outbox.push_back(pending_id);
         }
         self.pump_outbox(cx);
     }
@@ -568,8 +730,12 @@ impl Session {
     pub fn discard_failed(&mut self, pending_id: &str, cx: &mut Cx) {
         self.rt.outbox.retain(|x| x != pending_id);
         self.rt.outgoing.remove(pending_id);
+        self.rt.unsealed.remove(pending_id);
+        self.rt.send_timers.remove(pending_id);
         let changes = self.state.drop_post(pending_id);
         self.apply(changes, cx);
+        // Later posts of its conversation may have waited for it.
+        self.pump_outbox(cx);
     }
 
     pub fn edit_post(&mut self, post_id: &str, message: String, cx: &mut Cx) {
@@ -1703,3 +1869,9 @@ fn time_zone_offset_s() -> i32 {
 
 #[allow(dead_code)]
 fn _unused(_: SidebarCategories) {}
+
+/// A slash command (`/cmd`, not `//text`) without attachments: run, not posted.
+fn is_command(new: &NewPost) -> bool {
+    let msg = new.message.trim_start();
+    msg.starts_with('/') && !msg.starts_with("//") && new.file_ids.is_empty() && !new.props.contains_key(mm_api::models::E2EE_PROP)
+}
