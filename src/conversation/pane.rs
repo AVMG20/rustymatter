@@ -63,6 +63,9 @@ pub struct MessagePane {
     pub(super) composer: Entity<Composer>,
     pub(super) editing: Option<(Id, Entity<Composer>, Subscription)>,
     pub(super) focus: FocusHandle,
+    /// Focused by a click anywhere in the conversation that nothing else takes, so typing
+    /// afterwards still goes to the composer. Has no key bindings of its own.
+    click_focus: FocusHandle,
     pub(super) selected: Option<Id>,
     pub(super) hovered: Option<Id>,
     /// Row whose hover toolbar is under the pointer (keeps it open while the pointer is outside the row).
@@ -194,6 +197,7 @@ impl MessagePane {
             composer,
             editing: None,
             focus: cx.focus_handle(),
+            click_focus: cx.focus_handle(),
             selected: None,
             hovered: None,
             toolbar_hover: None,
@@ -237,6 +241,22 @@ impl MessagePane {
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |c, cx| c.focus(window, cx));
+    }
+
+    /// Moves a typed character (no ⌘/ctrl/alt) into the composer and focuses it.
+    fn type_into_composer(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &event.keystroke;
+        if k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
+            return;
+        }
+        let Some(ch) = k.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) else { return };
+        self.selected = None;
+        self.composer.update(cx, |c, cx| {
+            c.focus(window, cx);
+            c.insert_text(&ch, window, cx);
+        });
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub fn composer_focus(&self, cx: &App) -> FocusHandle {
@@ -956,7 +976,7 @@ impl MessagePane {
                 // Focus on another target (a dialog, the switcher, a search field) is the user's
                 // choice: leave it there. The pane's list and main composer are where stray focus
                 // lands, so reclaim it from those.
-                let ours = [this.focus.clone(), this.composer_focus(cx), handle.clone()];
+                let ours = [this.focus.clone(), this.click_focus.clone(), this.composer_focus(cx), handle.clone()];
                 if window.focused(cx).is_some_and(|f| !ours.contains(&f)) {
                     return;
                 }
@@ -1501,6 +1521,7 @@ macro_rules! list_actions {
 
 impl Render for MessagePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::pane();
         self.gif_active = crate::devdrive::window_active(window);
         if self.read_check_pending {
             self.read_check_pending = false;
@@ -1538,7 +1559,7 @@ impl Render for MessagePane {
 
         // Filled again while the list paints this frame.
         self.divider_bounds.set(None);
-        let list_el = list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)))
+        let list_el = list(self.list.clone(), cx.processor(|this, ix: usize, window, cx| crate::perf::row(|| this.render_row(ix, window, cx))))
             .size_full()
             // Room between the last message and the composer (Discord leaves a clear gap); the
             // list counts its padding when it scrolls to the bottom.
@@ -1563,22 +1584,8 @@ impl Render for MessagePane {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 // Typing with the list itself focused goes to the composer (not keys bubbling up
                 // from an inline editor inside a row).
-                if !this.focus.is_focused(window) {
-                    return;
-                }
-                let k = &event.keystroke;
-                if k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
-                    return;
-                }
-                if let Some(ch) = k.key_char.as_ref().filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) {
-                    let ch = ch.clone();
-                    this.selected = None;
-                    this.composer.update(cx, |c, cx| {
-                        c.focus(window, cx);
-                        c.insert_text(&ch, window, cx);
-                    });
-                    cx.stop_propagation();
-                    cx.notify();
+                if this.focus.is_focused(window) {
+                    this.type_into_composer(event, window, cx);
                 }
             }));
 
@@ -1640,6 +1647,15 @@ impl Render for MessagePane {
         div()
             .id(self.seed.clone())
             .key_context("Conversation")
+            // A click on plain chat area (message text, gaps) focuses the pane instead of the
+            // window root; typing then goes to the composer. Inner focusable elements (inline
+            // editors, pickers, the composer) take the click first.
+            .track_focus(&self.click_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.click_focus.is_focused(window) {
+                    this.type_into_composer(event, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| this.scroll_by_page(-1., cx)))
             .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| this.scroll_by_page(1., cx)))
             .on_action(cx.listener(|this, _: &JumpToUnread, _, cx| this.jump_to_unread(cx)))

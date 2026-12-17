@@ -16,7 +16,9 @@ guest/admin consoles, channel/team administration beyond create/join/leave/renam
 - **Low memory.** One window. Virtualized lists everywhere. Posts kept per channel are capped
   (keep the newest ~400 of non-visible channels; evict more on memory pressure). Images are decoded
   at display size, disk-cached, and dropped from RAM when off-screen (GPUI asset cache + explicit
-  `cx.drop_image` on eviction). The vendored Apple renderer uses 2 swapchain buffers.
+  `cx.drop_image` on eviction). The vendored Apple renderer keeps GPUI's 3 swapchain buffers: with
+  2, a live window resize waits a refresh for each drawable and sometimes stalls 1 s in
+  `nextDrawable`.
 - **Fast startup.** Window paints from the SQLite snapshot (servers, teams, channels, members, last
   ~60 posts of the last-open channel, users, drafts) in <150 ms; network sync then reconciles.
 - **Never lose text.** Drafts persist on every change (debounced 400 ms) and on quit.

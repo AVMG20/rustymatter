@@ -1023,6 +1023,7 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::perf::frame_start();
         // When the focused element goes away (e.g. a Settings page is swapped out), nothing is
         // focused and no "Shell" key binding matches any more (Esc, ⌘K, …). Take focus back.
         if window.focused(cx).is_none() {
@@ -1125,6 +1126,7 @@ impl Render for Shell {
                     .with_priority(1),
                 )
             })
+            .children(crate::perf::frame_end(window))
     }
 }
 

@@ -117,7 +117,8 @@ scripts/shots.sh                      # screenshots for the website → site/img
 
 `RUSTYMATTER_DEV_URL` and `RUSTYMATTER_DEV_TOKEN` make the app connect to a server without the login
 screen or the Keychain. `RUSTYMATTER_DRIVE=/tmp/rm.sock` lets `scripts/drive.py` click and type in the app
-for UI tests (`src/devdrive.rs` lists the commands). The architecture is described in `DESIGN.md`.
+for UI tests (`src/devdrive.rs` lists the commands). `RUSTYMATTER_PERF=1 RUST_LOG=info` logs the
+CPU time of every frame and how many message rows it rendered. The architecture is described in `DESIGN.md`.
 
 The website is in `site/`: static HTML and CSS, no build step.
 

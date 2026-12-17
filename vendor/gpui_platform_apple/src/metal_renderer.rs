@@ -1,5 +1,5 @@
-// Modified for Rustymatter (Apache-2.0 §4(b)): 2 swapchain buffers instead of 3, an optional
-// GPUI_SNAPSHOT frame dump for development, and offscreen rendering available outside tests.
+// Modified for Rustymatter (Apache-2.0 §4(b)): an optional GPUI_SNAPSHOT frame dump for
+// development, and offscreen rendering available outside tests.
 // Original: gpui_platform_apple 0.3.0 by Zed Industries, https://github.com/zed-industries/gpui
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
@@ -199,7 +199,7 @@ impl MetalRenderer {
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(2);
+        layer.setMaximumDrawableCount(3);
         // Allow texture reading for visual tests and UI automation screenshots
         // (captures without ScreenCaptureKit). Only debug builds pay the
         // presentation cost, even when `test-support` is compiled in.

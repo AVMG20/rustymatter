@@ -7,7 +7,7 @@ below. Each keeps its own license.
 
 | What | Where | License |
 |---|---|---|
-| `gpui_platform_apple` 0.3.0 from the Zed project (GPUI), Copyright 2022 - 2025 Zed Industries, Inc. Modified: 2 swapchain buffers instead of 3, an optional `GPUI_SNAPSHOT` frame dump for development, offscreen rendering outside tests (see the note at the top of `src/metal_renderer.rs`). | `vendor/gpui_platform_apple/` | Apache-2.0, full text in `vendor/gpui_platform_apple/LICENSE-APACHE` |
+| `gpui_platform_apple` 0.3.0 from the Zed project (GPUI), Copyright 2022 - 2025 Zed Industries, Inc. Modified: an optional `GPUI_SNAPSHOT` frame dump for development, offscreen rendering outside tests (see the note at the top of `src/metal_renderer.rs`). | `vendor/gpui_platform_apple/` | Apache-2.0, full text in `vendor/gpui_platform_apple/LICENSE-APACHE` |
 | [Lucide](https://lucide.dev) icons, some derived from [Feather](https://feathericons.com): 71 files from lucide-static 0.469.0 (with their license header) and the rest copied unchanged from `gpui-kit-assets` 1.0.0 (Lucide 1.43.0) | `assets/icons/*.svg` | ISC; the Feather-derived icons also MIT. Texts below. |
 | Window-control, resize-corner and GitHub icons copied unchanged from `gpui-kit-assets` 1.0.0 (gpui-component) | `assets/icons/window-*.svg`, `resize-corner.svg`, `github.svg` | Apache-2.0 (the GitHub mark is a trademark of GitHub, Inc.) |
 | Emoji names, shortcodes and categories generated from [emojibase-data](https://emojibase.dev) by `crates/markdown/tools/gen_emoji.py` | `crates/markdown/src/emoji/data.rs` | MIT, Copyright (c) 2017-present Miles Johnson |

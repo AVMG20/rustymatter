@@ -16,6 +16,7 @@ mod header;
 mod login;
 mod members;
 mod notify;
+mod perf;
 mod profile_card;
 mod rail;
 mod search;
