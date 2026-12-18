@@ -12,7 +12,7 @@
 //! Platforms: macOS UNUserNotificationCenter in the bundled app (asks permission once, banners
 //! grouped per channel and cleared when it is read), NSUserNotificationCenter for unbundled dev
 //! builds (+ dock badge / bounce); Linux freedesktop notifications with click-to-open; Windows
-//! toasts (no click routing, badge or bounce).
+//! toasts with click-to-open (taskbar badge and flash live in `crate::taskbar`).
 
 use crate::session::{ChannelType, Presence, ServerState, Sessions};
 use gpui::{App, Global};
@@ -695,7 +695,7 @@ mod platform {
 mod platform {
     //! Linux: freedesktop notifications over D-Bus (pure-Rust zbus); a click on the banner
     //! ("default" action) opens the post. Windows: toast notifications under the app's own id
-    //! (`crate::taskbar`), no click routing yet.
+    //! (`crate::taskbar`); a click on the banner opens the post.
     //! Each banner waits for its click on its own short-lived thread, nothing polls.
 
     use super::{Decision, OpenRequest};
@@ -741,15 +741,26 @@ mod platform {
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = req;
                 if let Some(id) = crate::taskbar::notification_app_id() {
                     n.app_id(id);
                 }
                 if sound != "none" {
                     n.sound_name(if sound == "default" { "Default" } else { &sound });
                 }
-                if let Err(e) = n.show() {
-                    log::debug!("notification dropped: {e}");
+                // A click on the banner ("Default", the toast's Activated event) opens the post.
+                // The thread waits until the banner is clicked, dismissed or times out into the
+                // Action Center.
+                match n.show() {
+                    Ok(handle) => {
+                        let _ = handle.wait_for_response(|r: &notify_rust::NotificationResponse| {
+                            if matches!(r, notify_rust::NotificationResponse::Default)
+                                && let Some(tx) = CLICKS.get()
+                            {
+                                let _ = tx.try_send(req);
+                            }
+                        });
+                    }
+                    Err(e) => log::debug!("notification dropped: {e}"),
                 }
             }
         });
