@@ -176,7 +176,14 @@ pub(crate) fn display(session: &gpui::Entity<crate::session::Session>, cx: &App)
 }
 
 pub fn settings(cx: &App) -> ConversationSettings {
-    cx.try_global::<ConversationSettings>().cloned().unwrap_or_default()
+    let mut s = cx.try_global::<ConversationSettings>().cloned().unwrap_or_default();
+    // Settings ▸ Appearance / Messages (these toggles used to be saved but never read here).
+    let app = crate::settings::settings(cx);
+    s.jumbo_emoji = app.jumbo_emoji;
+    s.show_inline_images = app.inline_images;
+    s.show_link_previews = app.link_previews;
+    s.send_on_cmd_enter = app.send_with_cmd_enter;
+    s
 }
 
 pub fn set_settings(settings: ConversationSettings, cx: &mut App) {

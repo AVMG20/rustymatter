@@ -370,10 +370,10 @@ fn account_block(account: &Account, reveal: Option<&Reveal>, cx: &App) -> Div {
         Status::Starting => muted("Loading encryption keys…"),
         Status::Ready { .. } => muted("On. Direct and group messages with people who use encryption can be end-to-end encrypted."),
         Status::NeedsChoice { other_devices } => muted(format!(
-            "Your account already has encryption keys on {} other {}. Get them from there to read your encrypted messages here, or use separate keys on this {}.",
+            "Set up keys on this {} to start using encryption here. Your account already has keys on {} other {}; get them from there instead if you also want to read earlier encrypted messages here.",
+            crate::ui::DEVICE,
             other_devices,
             if *other_devices == 1 { crate::ui::DEVICE } else { crate::ui::DEVICES },
-            crate::ui::DEVICE
         )),
         Status::Disabled => muted(format!("Off: encrypted messages can't be read on this {} and its key is not in your profile.", crate::ui::DEVICE)),
         Status::Failed(error) => div().text_color(color(palette::DANGER)).line_height(px(18.)).child(SharedString::from(error.clone())),
@@ -385,8 +385,10 @@ fn account_block(account: &Account, reveal: Option<&Reveal>, cx: &App) -> Div {
         Status::NeedsChoice { .. } if account.request.is_none() => {
             let (a, b) = (server_id.clone(), server_id.clone());
             actions = actions
-                .child(Button::new("e2ee-request").label(if cfg!(target_os = "macos") { "Get keys from your other Mac" } else { "Get keys from your other device" }).primary().small().disabled(busy).on_click(move |_, _, cx| super::request_keys(&a, cx)))
-                .child(Button::new("e2ee-separate").label(format!("Use separate keys on this {}", crate::ui::DEVICE)).small().disabled(busy).on_click(move |_, _, cx| super::create_separate_keys(&b, cx)));
+                // Setting up keys here is the main action (user request: new users took the
+                // "get keys" button for the way to start); getting them from another device is the extra.
+                .child(Button::new("e2ee-separate").label(format!("Set up keys on this {}", crate::ui::DEVICE)).primary().small().disabled(busy).on_click(move |_, _, cx| super::create_separate_keys(&b, cx)))
+                .child(Button::new("e2ee-request").label(if cfg!(target_os = "macos") { "Get keys from your other Mac" } else { "Get keys from your other device" }).small().disabled(busy).on_click(move |_, _, cx| super::request_keys(&a, cx)));
         }
         Status::Failed(_) => {
             let id = server_id.clone();

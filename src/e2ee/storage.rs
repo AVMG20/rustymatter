@@ -116,12 +116,36 @@ impl PlatformStorage {
 }
 
 impl Storage for PlatformStorage {
+    // macOS: in the app's single Keychain item (`rustymatter_store::keychain`), so an update asks
+    // for the password once, not once per secret.
+    #[cfg(target_os = "macos")]
+    fn load_identity(&self) -> Result<Option<Identity>> {
+        let account = keychain::account(&self.server_url, &self.user_id);
+        match rustymatter_store::keychain::identity(&account) {
+            Some(blob) => Ok(Some(Identity::from_blob(&blob)?)),
+            None => Ok(None),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn save_identity(&self, identity: &Identity) -> Result<()> {
+        let blob = zeroize::Zeroizing::new(identity.to_blob());
+        rustymatter_store::keychain::set_identity(&keychain::account(&self.server_url, &self.user_id), &blob);
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn delete_identity(&self) -> Result<()> {
+        rustymatter_store::keychain::delete_identity(&keychain::account(&self.server_url, &self.user_id));
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
     fn load_identity(&self) -> Result<Option<Identity>> {
         Ok(keychain::load(&self.server_url, &self.user_id)?)
     }
+    #[cfg(not(target_os = "macos"))]
     fn save_identity(&self, identity: &Identity) -> Result<()> {
         Ok(keychain::save(&self.server_url, &self.user_id, identity)?)
     }
+    #[cfg(not(target_os = "macos"))]
     fn delete_identity(&self) -> Result<()> {
         Ok(keychain::delete(&self.server_url, &self.user_id)?)
     }

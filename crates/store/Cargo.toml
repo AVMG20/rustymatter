@@ -12,6 +12,7 @@ anyhow = { workspace = true }
 log = { workspace = true }
 dirs = "6"
 rusqlite = { version = "0.37", features = ["bundled"] }
+zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

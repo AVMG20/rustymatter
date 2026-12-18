@@ -224,7 +224,7 @@ impl Session {
             eprintln!("cache restore: {} ms", t0.elapsed().as_millis());
         }
         let cache_dir = env.cache_root.join(cache::safe_name(&server.id));
-        let keep_decrypted = env.db.as_ref().and_then(|db| db.setting("e2ee.keep_history")).is_none_or(|v| v != "false");
+        let keep_decrypted = env.db.as_ref().and_then(|db| db.setting("e2ee.keep_history")).is_none_or(|v| v != "0" && v != "false");
         if !keep_decrypted {
             let dir = cache_dir.join(media::E2EE_DIR);
             cx.background_spawn(async move {

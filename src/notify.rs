@@ -197,7 +197,7 @@ pub fn decide(state: &ServerState, post_id: &str, mentioned: bool, app_level: &s
 
 /// Called by `Session` for every live post from someone else.
 pub fn post_arrived(state: &ServerState, post_id: &str, mentioned: bool, cx: &mut App) {
-    use crate::settings::{NotifyMode, Sound};
+    use crate::settings::NotifyMode;
     init(cx);
     let prefs = crate::settings::settings(cx);
     let app_level = match prefs.notify {
@@ -210,11 +210,7 @@ pub fn post_arrived(state: &ServerState, post_id: &str, mentioned: bool, cx: &mu
         let encrypted = state.post(post_id).is_some_and(|e| e.post.is_encrypted());
         d.body = if encrypted { "Encrypted message".into() } else { "New message".into() };
     }
-    let sound = match prefs.sound {
-        Sound::None => "none",
-        Sound::Default => "default",
-        Sound::Ping => "Ping",
-    };
+    let sound = prefs.sound.as_str();
     let is_mention = mentioned || state.channels.get(&d.channel_id).is_some_and(|c| c.kind.is_dm_or_gm());
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
@@ -287,6 +283,42 @@ pub fn refresh_badge(cx: &mut App) {
     g.badge = text.clone();
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     platform::set_badge(text.as_deref());
+}
+
+/// Notification sounds this platform offers, as (setting value, label); "default" comes first.
+/// macOS: the system alert sounds (NSSound names). Windows: the toast sounds. Linux: freedesktop
+/// sound-theme names.
+#[cfg(target_os = "macos")]
+pub const SOUNDS: &[(&str, &str)] = &[
+    ("default", "Glass (default)"),
+    ("Ping", "Ping"),
+    ("Pop", "Pop"),
+    ("Tink", "Tink"),
+    ("Purr", "Purr"),
+    ("Blow", "Blow"),
+    ("Bottle", "Bottle"),
+    ("Frog", "Frog"),
+    ("Funk", "Funk"),
+    ("Hero", "Hero"),
+    ("Morse", "Morse"),
+    ("Submarine", "Submarine"),
+    ("Sosumi", "Sosumi"),
+    ("Basso", "Basso"),
+];
+#[cfg(target_os = "windows")]
+pub const SOUNDS: &[(&str, &str)] =
+    &[("default", "Default"), ("IM", "Instant message"), ("Mail", "Mail"), ("SMS", "Text message"), ("Reminder", "Reminder")];
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const SOUNDS: &[(&str, &str)] =
+    &[("default", "Message (default)"), ("bell", "Bell"), ("complete", "Complete"), ("dialog-information", "Information")];
+
+/// Plays a notification sound once, so Settings can let you hear it (macOS only: Windows and
+/// Linux play their sounds as part of a notification, so there is nothing to play on its own).
+pub fn preview_sound(sound: &str) {
+    #[cfg(target_os = "macos")]
+    platform::play(sound);
+    #[cfg(not(target_os = "macos"))]
+    let _ = sound;
 }
 
 /// `refresh_badge` on the next effect cycle (safe to call while a `Session` is being updated).
@@ -610,7 +642,7 @@ mod platform {
         true
     }
 
-    fn play(sound: &str) {
+    pub fn play(sound: &str) {
         let name = match sound {
             "none" | "" => return,
             "default" => "Glass",
@@ -694,7 +726,7 @@ mod platform {
             {
                 n.action("default", "Open").hint(notify_rust::Hint::Category("im.received".into()));
                 if sound != "none" {
-                    n.sound_name("message-new-instant");
+                    n.sound_name(if sound == "default" { "message-new-instant" } else { &sound });
                 }
                 match n.show() {
                     Ok(handle) => handle.wait_for_action(|action| {
@@ -714,7 +746,7 @@ mod platform {
                     n.app_id(id);
                 }
                 if sound != "none" {
-                    n.sound_name("Default");
+                    n.sound_name(if sound == "default" { "Default" } else { &sound });
                 }
                 if let Err(e) = n.show() {
                     log::debug!("notification dropped: {e}");

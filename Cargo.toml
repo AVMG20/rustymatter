@@ -4,7 +4,7 @@ exclude = ["vendor/gpui_platform_apple"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 
@@ -32,6 +32,7 @@ gpui-component = { version = "1.0.0", features = ["tree-sitter", "tree-sitter-ba
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+zeroize = "1"
 log = { workspace = true }
 gpui-base = "1.0.0"
 jiff = "0.2"

@@ -48,6 +48,7 @@ pub static INDEX: &[Entry] = &[
     entry!(Appearance, THIS_DEVICE, "Animate GIFs", "Always, on hover or never", ["gif", "animation", "autoplay", "motion", "play"], "appearance.gifs"),
     entry!(Appearance, THIS_DEVICE, "Large emoji", "Messages of only emoji (up to 27) show them big", ["jumbo", "emoji", "big", "emoticon", "smiley"], "appearance.jumbo_emoji"),
     entry!(Appearance, THIS_DEVICE, "Show company badges", "A small badge after names, based on the domain of their email address", ["badge", "domain", "org", "organization", "company", "email"], "appearance.org_badges"),
+    entry!(Appearance, THIS_DEVICE, "Company badge colours", "Pick a colour per company badge", ["badge", "colour", "color", "company", "domain", "label", "org"], "appearance.org_colors"),
     // ---- Messages
     entry!(Messages, "Composer", if MAC { "Send with ⌘↵" } else { "Send with Ctrl+Enter" }, "↵ inserts a new line", ["enter", "return", "newline", "cmd", "ctrl", "send", "shortcut"], "messages.cmd_enter"),
     entry!(Messages, ACCOUNT, "Collapsed reply threads", "Replies stay in threads instead of the channel", ["threads", "replies", "crt", "collapse"], "messages.crt"),
@@ -55,7 +56,7 @@ pub static INDEX: &[Entry] = &[
     // ---- Notifications
     entry!(Notifications, "Desktop notifications", "Allow notifications", "Shown when notifications are off for Rustymatter in System Settings", ["permission", "system settings", "banners", "blocked", "allow"], "notifications.permission"),
     entry!(Notifications, "Desktop notifications", "Notify me about", "All messages, mentions and DMs, or nothing", ["alerts", "banners", "mentions", "dm", "mute", "desktop", "do not disturb"], "notifications.mode"),
-    entry!(Notifications, "Desktop notifications", "Sound", "The sound a notification plays", ["audio", "ping", "chime", "silent", "alert"], "notifications.sound"),
+    entry!(Notifications, "Desktop notifications", "Sound", "The sound a notification plays", ["audio", "ping", "chime", "silent", "alert", "glass", "pop", "tink", "purr", "submarine", "effect"], "notifications.sound"),
     entry!(Notifications, "Desktop notifications", "Hide message text", "Notifications say “New message” instead of the text", ["privacy", "preview", "content", "private"], "notifications.hide_content"),
     entry!(Notifications, DOCK, "Dot for unread messages", "Otherwise the badge counts mentions only", ["dock", "taskbar", "badge", "dot", "unread", "count", "icon"], "notifications.badge_dot"),
     entry!(

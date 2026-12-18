@@ -800,6 +800,10 @@ impl Shell {
     // ------------------------------------------------------------------ events
 
     fn on_rail(&mut self, _: &Entity<Rail>, ev: &RailEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Going to a conversation from the rail leaves Settings / Add server.
+        if matches!(ev, RailEvent::Home(_) | RailEvent::Team(..) | RailEvent::Dm(..)) {
+            self.close_overlay(window, cx);
+        }
         match ev.clone() {
             RailEvent::Home(ix) => self.select_session(ix, None, false, window, cx),
             RailEvent::Team(ix, team) => self.select_session(ix, Some(team), false, window, cx),
@@ -1104,7 +1108,9 @@ impl Render for Shell {
                     .children(panel),
             )
             .when_some(self.overlay.as_ref().map(|(v, _)| v.clone()), |el, view| {
-                el.child(div().absolute().top(px(metrics::TITLEBAR_H)).left_0().right_0().bottom_0().bg(color(palette::BG)).occlude().child(view))
+                // The rail stays visible beside Settings / Add server, so a click on Home or a team
+                // goes straight back to the chats.
+                el.child(div().absolute().top(px(metrics::TITLEBAR_H)).left(px(rail_w)).right_0().bottom_0().bg(color(palette::BG)).occlude().child(view))
             })
             .when_some(self.switcher.as_ref().map(|(v, _)| v.clone()), |el, view| {
                 // Like the dialogs, the switcher dims the whole window (title bar and rail too) and

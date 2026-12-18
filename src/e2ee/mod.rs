@@ -385,7 +385,7 @@ pub fn import_key(server_id: &str, identity: rustymatter_crypto::Identity, cx: &
     });
 }
 
-/// "Use separate keys on this Mac".
+/// "Set up keys on this Mac".
 pub fn create_separate_keys(server_id: &str, cx: &mut App) {
     run(server_id, cx, |engine| {
         engine.create_identity()?;

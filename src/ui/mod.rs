@@ -2,7 +2,7 @@
 mod avatar;
 pub mod icons;
 pub mod menu;
-mod org_badge;
+pub mod org_badge;
 pub mod safety;
 pub mod time;
 mod toast;

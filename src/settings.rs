@@ -27,12 +27,6 @@ pub enum NotifyMode {
     Off,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sound {
-    None,
-    Default,
-    Ping,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GifMode {
@@ -46,7 +40,8 @@ pub enum GifMode {
 pub struct AppSettings {
     /// Desktop notifications.
     pub notify: NotifyMode,
-    pub sound: Sound,
+    /// Notification sound: "none", "default" or a sound name from `crate::notify::SOUNDS`.
+    pub sound: String,
     /// "Encrypted message" / "New message" instead of the text.
     pub hide_content: bool,
     /// Dock badge shows a dot (not a count) when there are only unreads.
@@ -61,6 +56,9 @@ pub struct AppSettings {
     pub jumbo_emoji: bool,
     /// Company badge after names, from the domain of their email address (`ui::org_badge`).
     pub org_badges: bool,
+    /// Company badge colour per email domain (`example.com` → 0x2563eb); other domains get one
+    /// from the automatic palette. Settings ▸ Appearance ▸ Company badges.
+    pub org_colors: std::collections::BTreeMap<String, u32>,
     /// Keep decrypted text in the local cache (DESIGN.md §5.9).
     pub keep_decrypted_history: bool,
 }
@@ -69,7 +67,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
             notify: NotifyMode::Mentions,
-            sound: Sound::Default,
+            sound: "default".into(),
             hide_content: false,
             badge_dot: true,
             bounce_on_mention: false,
@@ -80,12 +78,32 @@ impl Default for AppSettings {
             animate_gifs: GifMode::Always,
             jumbo_emoji: true,
             org_badges: true,
+            org_colors: default_org_colors(),
             keep_decrypted_history: true,
         }
     }
 }
 
 impl Global for AppSettings {}
+
+/// No company has a chosen colour until the user picks one in Settings.
+fn default_org_colors() -> std::collections::BTreeMap<String, u32> {
+    std::collections::BTreeMap::new()
+}
+
+/// `domain=rrggbb;domain=rrggbb` ⇄ map. Unknown / malformed parts are skipped.
+fn parse_org_colors(v: &str) -> std::collections::BTreeMap<String, u32> {
+    v.split(';')
+        .filter_map(|part| {
+            let (d, c) = part.split_once('=')?;
+            Some((d.trim().to_lowercase(), u32::from_str_radix(c.trim(), 16).ok()?))
+        })
+        .filter(|(d, c)| !d.is_empty() && *c <= 0xffffff)
+        .collect()
+}
+fn format_org_colors(m: &std::collections::BTreeMap<String, u32>) -> String {
+    m.iter().map(|(d, c)| format!("{d}={c:06x}")).collect::<Vec<_>>().join(";")
+}
 
 fn flag(v: bool) -> &'static str {
     if v { "1" } else { "0" }
@@ -103,9 +121,9 @@ impl AppSettings {
                 _ => d.notify,
             },
             sound: match get("notify.sound").as_deref() {
-                Some("none") => Sound::None,
-                Some("ping") => Sound::Ping,
-                Some("default") => Sound::Default,
+                // Before 0.1.6 the only sound besides the default was "ping".
+                Some("ping") => "Ping".into(),
+                Some(v) if v == "none" || crate::notify::SOUNDS.iter().any(|(n, _)| *n == v) => v.into(),
                 _ => d.sound,
             },
             hide_content: b("notify.hide_content", d.hide_content),
@@ -123,6 +141,7 @@ impl AppSettings {
             },
             jumbo_emoji: b("display.jumbo_emoji", d.jumbo_emoji),
             org_badges: b("display.org_badges", d.org_badges),
+            org_colors: get("display.org_colors").map(|v| parse_org_colors(&v)).unwrap_or(d.org_colors),
             keep_decrypted_history: b("e2ee.keep_history", d.keep_decrypted_history),
         }
     }
@@ -135,12 +154,7 @@ impl AppSettings {
                 NotifyMode::Off => "off",
             }
             .into()),
-            ("notify.sound", match self.sound {
-                Sound::None => "none",
-                Sound::Default => "default",
-                Sound::Ping => "ping",
-            }
-            .into()),
+            ("notify.sound", self.sound.clone()),
             ("notify.hide_content", flag(self.hide_content).into()),
             ("notify.badge_dot", flag(self.badge_dot).into()),
             ("notify.bounce", flag(self.bounce_on_mention).into()),
@@ -156,6 +170,7 @@ impl AppSettings {
             .into()),
             ("display.jumbo_emoji", flag(self.jumbo_emoji).into()),
             ("display.org_badges", flag(self.org_badges).into()),
+            ("display.org_colors", format_org_colors(&self.org_colors)),
             ("e2ee.keep_history", flag(self.keep_decrypted_history).into()),
         ]
     }
@@ -450,6 +465,112 @@ impl SettingsView {
     }
 }
 
+/// Settings ▸ Appearance ▸ Company badges: every company domain seen on the connected servers (and
+/// every domain that has a chosen colour), each with its badge and a row of colours to pick from.
+fn company_colors(s: &AppSettings, cx: &App) -> Div {
+    use crate::ui::org_badge::{PICKER_COLORS, auto_color, org_of, tile};
+    let mut counts: std::collections::BTreeMap<String, (String, usize)> = std::collections::BTreeMap::new();
+    for session in cx.try_global::<Sessions>().map(|s| s.list.clone()).unwrap_or_default() {
+        for u in session.read(cx).state.users.values().filter(|u| !u.is_bot && u.delete_at == 0) {
+            if let Some(org) = org_of(&u.email) {
+                counts.entry(org.domain).or_insert((org.letter, 0)).1 += 1;
+            }
+        }
+    }
+    for domain in s.org_colors.keys() {
+        counts.entry(domain.clone()).or_insert_with(|| (domain.chars().next().map(String::from).unwrap_or_default(), 0));
+    }
+    let mut domains: Vec<(String, String, usize)> = counts.into_iter().map(|(d, (l, n))| (d, l, n)).collect();
+    domains.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let mut list = v_flex().pb_2().border_b_1().border_color(color(palette::BORDER));
+    list = list.child(
+        v_flex()
+            .pt_2()
+            .pb_1()
+            .gap_0p5()
+            .child(div().text_color(color(palette::TEXT)).child("Company badge colours"))
+            .child(div().text_size(px(12.)).text_color(color(palette::MUTED)).child("Pick a colour per company; Auto picks one from the domain.")),
+    );
+    if domains.is_empty() {
+        return list.child(muted("No companies yet: badges appear once people from a company domain show up."));
+    }
+    for (ix, (domain, letter, people)) in domains.into_iter().enumerate() {
+        let chosen = s.org_colors.get(&domain).copied();
+        let current = chosen.unwrap_or_else(|| auto_color(&domain));
+        let swatches = PICKER_COLORS.iter().enumerate().map(|(i, c)| {
+            let (c, d) = (*c, domain.clone());
+            let selected = chosen == Some(c);
+            div()
+                .id(SharedString::from(format!("org-color-{ix}-{i}")))
+                .size(px(18.))
+                .rounded(px(4.))
+                .bg(color(c))
+                .cursor_pointer()
+                .border_2()
+                .border_color(if selected { color(palette::TEXT) } else { gpui::transparent_black() })
+                .hover(|st| st.border_color(color(palette::MUTED_2)))
+                .on_click(move |_, _, cx| update(cx, |s| {
+                    s.org_colors.insert(d.clone(), c);
+                }))
+        });
+        let d_auto = domain.clone();
+        list = list.child(
+            h_flex()
+                .py_1()
+                .gap_2()
+                .child(tile(&letter, current, metrics::NAME_FONT))
+                .child(div().min_w(px(150.)).text_color(color(palette::TEXT)).child(domain.clone()))
+                .child(div().flex_1().text_size(px(12.)).text_color(color(palette::MUTED)).child(match people {
+                    0 => String::new(),
+                    1 => "1 person".to_string(),
+                    n => format!("{n} people"),
+                }))
+                .child(h_flex().gap_1().children(swatches))
+                .child(
+                    Button::new(SharedString::from(format!("org-auto-{ix}")))
+                        .label("Auto")
+                        .small()
+                        .ghost()
+                        .selected(chosen.is_none())
+                        .on_click(move |_, _, cx| update(cx, |s| {
+                            s.org_colors.remove(&d_auto);
+                        })),
+                ),
+        );
+    }
+    list
+}
+
+/// Settings ▸ Notifications ▸ Sound: a menu of the sounds this platform has; picking one plays it
+/// (on macOS) so you hear what you chose.
+fn sound_menu(current: &str) -> impl IntoElement {
+    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+    let label = if current == "none" {
+        "None"
+    } else {
+        crate::notify::SOUNDS.iter().find(|(n, _)| *n == current).map(|(_, l)| *l).unwrap_or("Default")
+    };
+    let current = current.to_string();
+    Button::new("sound")
+        .label(label)
+        .small()
+        .outline()
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            let item = |name: &'static str, label: &'static str| {
+                PopupMenuItem::new(label).checked(current == name).on_click(move |_, _, cx| {
+                    update(cx, |s| s.sound = name.into());
+                    crate::notify::preview_sound(name);
+                })
+            };
+            let mut menu = menu.item(item("none", "None")).separator();
+            for (name, label) in crate::notify::SOUNDS {
+                menu = menu.item(item(name, label));
+            }
+            menu.max_h(px(360.)).scrollable(true)
+        })
+}
+
 fn section_title(text: &'static str) -> Div {
     div().pt_2().pb_1().text_size(px(12.)).text_color(color(palette::MUTED)).child(text)
 }
@@ -658,6 +779,7 @@ impl SettingsView {
                 Some("A small badge after names, based on the domain of their email address."),
                 toggle("org-badges", s.org_badges, |s, v| s.org_badges = v),
             ))
+            .when(s.org_badges, |page| page.child(anchored(&["appearance.org_colors"], self.reveal.as_ref(), company_colors(&s, cx))))
     }
 
     fn messages(&self, cx: &mut Context<Self>) -> Div {
@@ -729,9 +851,7 @@ impl SettingsView {
                 "notifications.sound",
                 "Sound",
                 None,
-                segmented("sound", &[(Sound::None, "None"), (Sound::Default, "Default"), (Sound::Ping, "Ping")], s.sound, |v, cx| {
-                    update(cx, |s| s.sound = v)
-                }),
+                sound_menu(&s.sound),
             ))
             .child(self.row(
                 "notifications.hide_content",
@@ -957,14 +1077,14 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, GifMode, NotifyMode, Sound};
+    use super::{AppSettings, GifMode, NotifyMode};
     use std::collections::HashMap;
 
     #[test]
     fn settings_round_trip_through_key_values() {
         let custom = AppSettings {
             notify: NotifyMode::Off,
-            sound: Sound::Ping,
+            sound: "Ping".into(),
             hide_content: true,
             font_size: 16,
             animate_gifs: GifMode::Hover,

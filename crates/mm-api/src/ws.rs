@@ -75,6 +75,13 @@ impl Drop for SocketHandle {
     }
 }
 
+/// How often a connected client tells the server "this user is active" (`user_update_active_status`).
+/// Without it the server marks an idle user away after its `UserStatusAwayTimeout` (5 minutes by
+/// default), like Mattermost's own apps do when you step away. Rustymatter keeps you online while it
+/// runs (user request, Discord-style): only the status you pick yourself or quitting changes it. A
+/// status picked by hand (away, do not disturb, offline) is never overridden by this.
+const KEEP_ONLINE: Duration = Duration::from_secs(60);
+
 const SOCKET: Token = Token(0);
 const WAKE: Token = Token(1);
 const READ_TIMEOUT: Duration = Duration::from_secs(75);
@@ -319,6 +326,7 @@ impl Worker {
         let mut ping: Option<(Instant, Duration)> = None;
         let mut hello = false;
         let mut action_seq: i64 = 2;
+        let mut next_active: Option<Instant> = None;
         loop {
             // 1. commands
             loop {
@@ -372,6 +380,23 @@ impl Worker {
                     }
                 }
             }
+            // 2b. keep the user online (see KEEP_ONLINE)
+            if hello {
+                let now = Instant::now();
+                match next_active {
+                    None => next_active = Some(now + KEEP_ONLINE),
+                    Some(at) if now >= at => {
+                        let msg = json!({
+                            "seq": action_seq, "action": "user_update_active_status",
+                            "data": { "user_is_active": true, "manual": false },
+                        });
+                        action_seq += 1;
+                        let _ = ws.write(Message::text(msg.to_string()));
+                        next_active = Some(now + KEEP_ONLINE);
+                    }
+                    Some(_) => {}
+                }
+            }
             // 3. flush queued writes (pongs, actions)
             match ws.flush() {
                 Ok(()) => {}
@@ -396,6 +421,10 @@ impl Worker {
                     }
                     READ_TIMEOUT - idle
                 }
+            };
+            let timeout = match next_active {
+                Some(at) => timeout.min(at.saturating_duration_since(now)),
+                None => timeout,
             };
             // Windows: re-arm the readiness poll (reads bypass mio, so it never re-arms itself),
             // and wake at least every 2 s in case a readiness edge was still missed.

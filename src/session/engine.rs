@@ -1174,7 +1174,7 @@ impl Session {
         }
         Some(Box::new(move || {
             // Read here, not on the main thread: the shared connection may be busy writing.
-            let keep_revealed = db.setting("e2ee.keep_history").map(|v| v != "false").unwrap_or(true);
+            let keep_revealed = db.setting("e2ee.keep_history").map(|v| v != "0" && v != "false").unwrap_or(true);
             if let Err(e) = db.save_snapshot(&server_id, &snap) {
                 log::warn!("snapshot: {e}");
             }
