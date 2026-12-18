@@ -316,7 +316,14 @@ impl MessagePane {
                 self.refresh_display(cx);
                 cx.notify();
             }
-            SessionEvent::Image(_) => cx.notify(),
+            SessionEvent::Image(key) => {
+                // An image without a server-given size (link in an encrypted message) gets its real
+                // shape once downloaded: its row changes height.
+                if matches!(key, crate::session::ImageKey::Direct(_) | crate::session::ImageKey::External(_)) {
+                    self.list.remeasure();
+                }
+                cx.notify()
+            }
             SessionEvent::Sidebar => {
                 // Unread state (pill, mark-read) may have changed; prefs may have toggled CRT,
                 // compact mode or the clock.

@@ -10,14 +10,15 @@ use std::sync::Arc;
 use super::lightbox::LightboxImage;
 use super::markdown_view::{self, MdRender};
 use super::pane::{Download, MessagePane};
-use crate::session::{FileInfo, Id, ImageKey, ImageState};
+use crate::session::{FileInfo, Id, ImageKey, ImageState, Session};
 use crate::theme::{color, color_a, metrics, palette};
 use crate::settings::GifMode;
 use crate::ui::{self, Ic, icon, time};
 use mm_api::models::Embed;
 
 const MAX_W: f32 = 400.;
-const MAX_H: f32 = 300.;
+/// Tall images (portrait GIFs) may be this high, so they show whole instead of cropped.
+const MAX_H: f32 = 480.;
 const GRID_W: f32 = 240.;
 const GRID_H: f32 = 180.;
 
@@ -61,6 +62,27 @@ pub fn fit(w: u32, h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
     }
     let scale = (max_w / w as f32).min(max_h / h as f32).min(1.);
     ((w as f32 * scale).max(24.), (h as f32 * scale).max(24.))
+}
+
+/// Pixel size of downloaded images whose size the server didn't send (links in encrypted
+/// messages: the server can't read them, so `metadata.images` has nothing). Read from the file
+/// header once per image and kept, so the tile has the image's real shape instead of a cropped box.
+#[derive(Default)]
+struct ImageDims(std::collections::HashMap<Arc<Path>, Option<(u32, u32)>>);
+impl Global for ImageDims {}
+
+/// The size of a downloaded image (`None` until it is downloaded, or when it can't be read).
+pub(super) fn downloaded_dims(session: &Entity<Session>, key: &ImageKey, cx: &mut App) -> Option<(u32, u32)> {
+    let ImageState::Ready(path) = session.read(cx).image_cached(key) else { return None };
+    let cache = &mut cx.default_global::<ImageDims>().0;
+    *cache.entry(path.clone()).or_insert_with(|| {
+        // Cached files have no extension: tell the format from the content.
+        image::ImageReader::open(&*path)
+            .and_then(|r| r.with_guessed_format())
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+            .filter(|(w, h)| *w > 0 && *h > 0)
+    })
 }
 
 /// Decoded `FileInfo.mini_preview` (tiny base64 JPEG) per file id, shown blurred-up while the
@@ -557,7 +579,13 @@ impl MessagePane {
                 "opengraph" => out.push(self.opengraph_card(post_id, n, embed, &meta, cx)),
                 "image" => {
                     let m = meta.get(&embed.url);
-                    let (w, h) = (m.map(|m| m.width).unwrap_or(0), m.map(|m| m.height).unwrap_or(0));
+                    let (mut w, mut h) = (m.map(|m| m.width).unwrap_or(0), m.map(|m| m.height).unwrap_or(0));
+                    if w == 0 || h == 0 {
+                        // No size from the server (encrypted message): the downloaded file's.
+                        if let Some((dw, dh)) = downloaded_dims(&self.session, &image_key(&embed.url), cx) {
+                            (w, h) = (dw, dh);
+                        }
+                    }
                     let dims = fit(w, h, MAX_W, MAX_H);
                     let image = LightboxImage {
                         key: image_key(&embed.url),
