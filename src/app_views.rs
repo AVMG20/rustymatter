@@ -123,6 +123,13 @@ pub fn search(
 }
 
 /// Puts `terms` into an open search panel.
+/// Puts the cursor in an open search panel's field with its text selected (⌘F again).
+pub fn focus_search(view: &AnyView, window: &mut Window, cx: &mut Context<Shell>) {
+    if let Ok(view) = view.clone().downcast::<SearchPanel>() {
+        view.update(cx, |v, cx| v.focus_field(window, cx));
+    }
+}
+
 pub fn set_search_query(view: &AnyView, terms: &str, window: &mut Window, cx: &mut Context<Shell>) {
     if let Ok(view) = view.clone().downcast::<SearchPanel>() {
         view.update(cx, |v, cx| v.set_query(terms, window, cx));

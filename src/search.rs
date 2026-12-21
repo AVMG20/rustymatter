@@ -169,6 +169,14 @@ impl SearchPanel {
         this
     }
 
+    /// Focuses the field and selects its text, as ⌘F does in a browser's find bar.
+    pub fn focus_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.update(cx, |q, cx| {
+            q.focus(window, cx);
+            q.select_all(window, cx);
+        });
+    }
+
     /// Pre-fills the field and searches (hashtag clicks, `/search`).
     pub fn set_query(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.to_string();

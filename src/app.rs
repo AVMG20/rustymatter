@@ -528,8 +528,15 @@ impl Shell {
                 return;
             }
         }
-        if self.panel.as_ref().is_some_and(|p| p.kind == kind) {
-            self.close_panel(window, cx);
+        if let Some(panel) = self.panel.as_ref().filter(|p| p.kind == kind) {
+            // ⌘F / ⌘⇧F again goes back to the search field (like find in a browser); the other
+            // panels toggle.
+            if matches!(kind, PanelKind::SearchChannel | PanelKind::SearchAll) {
+                let view = panel.view.clone();
+                crate::app_views::focus_search(&view, window, cx);
+            } else {
+                self.close_panel(window, cx);
+            }
             return;
         }
         let channel = self.current_channel();
