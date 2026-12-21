@@ -3,7 +3,7 @@
 //! Saved, Pinned and Channel files.
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_component::Sizable as _;
 use gpui_component::button::ButtonVariants as _;
 
@@ -211,11 +211,13 @@ impl SearchPanel {
     fn query_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             InputEvent::Change => {
+                // Several queued changes see the same text: handle it once.
+                if self.ran_text.as_deref() == Some(self.query.read(cx).value().as_ref()) {
+                    return;
+                }
                 self.update_hints(cx);
                 // Search as you type; the server is asked once typing pauses.
-                if self.ran_text.as_deref() != Some(self.query.read(cx).value().as_ref()) {
-                    self.search(true, cx);
-                }
+                self.search(true, cx);
                 cx.notify();
             }
             InputEvent::PressEnter { shift, .. } => {
@@ -224,7 +226,7 @@ impl SearchPanel {
                     self.apply_hint(ix, window, cx);
                 } else if self.source == SearchSource::Messages && self.ran_text.as_deref() == Some(self.query.read(cx).value().as_ref()) && matches!(&self.results, Results::Posts(ids) if !ids.is_empty()) {
                     // Like find on a page: Enter goes to the next match, ⇧Enter back.
-                    self.step(if *shift { -1 } else { 1 }, cx);
+                    self.step(if *shift { -1 } else { 1 }, window, cx);
                 } else {
                     self.run(cx);
                     self.current = None;
@@ -282,7 +284,9 @@ impl SearchPanel {
             cx.notify();
             return;
         }
-        let mut terms = text.clone();
+        let mut terms = LocalQuery::server_terms(&text);
+        // Only an incomplete filter so far (`from:`): nothing to ask the server yet.
+        let ask_server = !terms.is_empty();
         let mut only_channel: Option<Id> = None;
         if let (SearchScope::Channel(id), SearchSource::Messages | SearchSource::Files) = (&self.scope, self.source) {
             if !terms.contains("in:") {
@@ -311,8 +315,17 @@ impl SearchPanel {
         if source == SearchSource::Messages {
             self.server_ids.clear();
             self.server_error = None;
-            self.server_pending = true;
+            self.server_pending = ask_server;
             self.refresh_local(cx);
+            if !ask_server {
+                // Only a filter still being typed: keep showing the start screen.
+                if LocalQuery::parse(&text).is_none() {
+                    self.results = Results::Idle;
+                }
+                self.task = None;
+                cx.notify();
+                return;
+            }
         } else {
             self.results = Results::Loading;
         }
@@ -371,7 +384,7 @@ impl SearchPanel {
     }
 
     /// Shows the next (`1`) or previous (`-1`) match in the conversation.
-    fn step(&mut self, dir: i32, cx: &mut Context<Self>) {
+    fn step(&mut self, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
         let Results::Posts(ids) = &self.results else { return };
         if ids.is_empty() {
             return;
@@ -382,16 +395,44 @@ impl SearchPanel {
             None => n - 1,
             Some(i) => (i as i32 + dir).rem_euclid(n),
         } as usize;
-        self.reveal(ix, cx);
+        self.reveal(ix, window, cx);
     }
 
-    fn reveal(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn arrow(&mut self, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.hints.is_empty() {
+            let n = self.hints.len() as i32;
+            self.hint_ix = (self.hint_ix as i32 + dir).rem_euclid(n) as usize;
+            cx.stop_propagation();
+            cx.notify();
+        } else if self.source == SearchSource::Messages && matches!(&self.results, Results::Posts(ids) if !ids.is_empty()) {
+            self.step(dir, window, cx);
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Shows result `ix` in its conversation, keeping the cursor in the search field.
+    fn reveal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Results::Posts(ids) = &self.results else { return };
         let Some(post_id) = ids.get(ix).cloned() else { return };
-        let Some(channel_id) = self.session.read(cx).state.post(&post_id).map(|e| e.post.channel_id.clone()) else { return };
+        let state = &self.session.read(cx).state;
+        let Some(channel_id) = state.post(&post_id).map(|e| e.post.channel_id.clone()) else { return };
+        // The list has a channel heading before each run of one channel's results.
+        let mut item = ix;
+        let mut last: Option<&str> = None;
+        for id in &ids[..=ix] {
+            let ch = state.post(id).map(|e| e.post.channel_id.as_str());
+            if ch.is_some() && ch != last {
+                item += 1;
+                last = ch;
+            }
+        }
         self.current = Some(ix);
-        self.scroll.scroll_to_item(ix);
+        self.scroll.scroll_to_item(item);
         cx.emit(SearchEvent::Reveal { channel_id, post_id });
+        // Opening another conversation focuses its composer: come back to the field after it.
+        cx.defer_in(window, |this, window, cx| this.query.update(cx, |q, cx| q.focus(window, cx)));
         cx.notify();
     }
 
@@ -462,11 +503,6 @@ impl SearchPanel {
         self.hints.clear();
         self.hint_ix = 0;
         let text = self.query.read(cx).value().to_string();
-        // The search for this text already ran: suggestions come back once the field changes.
-        if self.ran_text.as_deref() == Some(text.as_str()) {
-            return;
-        }
-        self.ran_text = None;
         let word = text.rsplit(' ').next().unwrap_or("").to_string();
         if word.is_empty() {
             return;
@@ -524,9 +560,8 @@ impl SearchPanel {
             q.set_selected_range(end..end, cx);
             q.focus(window, cx);
         });
-        self.ran_text = None;
         self.update_hints(cx);
-        cx.notify();
+        self.search(true, cx);
     }
 
     /// Enter must run the search when the highlighted hint would not change the text
@@ -549,20 +584,24 @@ impl SearchPanel {
             q.set_selected_range(end..end, cx);
         });
         self.update_hints(cx);
-        cx.notify();
+        // A picked value (`from:bruno `) is complete: search with it now.
+        self.search(!self.hints.is_empty(), cx);
     }
 
     // ------------------------------------------------------------------ render
 
-    fn render_posts(&self, ids: &[Id], cx: &mut Context<Self>) -> Div {
+    /// Result rows with a channel heading wherever the channel changes (one scroll item each).
+    fn render_posts(&self, ids: &[Id], cx: &mut Context<Self>) -> Vec<AnyElement> {
         let typed = self.query.read(cx).value().to_string();
         let highlight = match LocalQuery::parse(&typed) {
             Some(q) if self.source == SearchSource::Messages => vec![q.phrase].into_iter().filter(|p| !p.is_empty()).collect(),
             _ => query_words(&self.last_query),
         };
         let opts = CompactOptions { show_channel: false, highlight, max_chars: 400, jumbo: Some(SEARCH_JUMBO_EMOJI) };
-        let find_in_conversation = matches!(self.scope, SearchScope::Channel(_)) && self.source == SearchSource::Messages;
-        let mut out = div().flex().flex_col().pb(px(8.));
+        // Message search results are stepped through (Enter / click) and stay open; the lists
+        // (mentions, saved, pinned) jump to the message.
+        let stepping = self.source == SearchSource::Messages;
+        let mut out: Vec<AnyElement> = Vec::new();
         let mut last_channel: Option<Id> = None;
         for (ix, id) in ids.iter().enumerate() {
             let Some((channel_id, channel_label)) = ({
@@ -583,7 +622,7 @@ impl SearchPanel {
                 continue;
             };
             if last_channel.as_deref() != Some(channel_id.as_str()) {
-                out = out.child(
+                out.push(
                     div()
                         .px(px(14.))
                         .pt(px(10.))
@@ -591,14 +630,15 @@ impl SearchPanel {
                         .text_size(px(metrics::SMALL_FONT))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(color(palette::MUTED))
-                        .child(SharedString::from(channel_label)),
+                        .child(SharedString::from(channel_label))
+                        .into_any_element(),
                 );
                 last_channel = Some(channel_id.clone());
             }
             let row = compact_post(&self.session, id, &opts, cx);
             let (cid, pid) = (channel_id.clone(), id.clone());
             let current = self.current == Some(ix);
-            out = out.child(
+            out.push(
                 div()
                     .id(("result", ix))
                     .mx(px(6.))
@@ -609,18 +649,18 @@ impl SearchPanel {
                     .when(current, |d| d.bg(color(palette::SELECTED)))
                     .hover(|s| s.bg(color(palette::HOVER)))
                     .child(row)
-                    .tooltip(ui::tooltip("Show in conversation"))
+                    .tooltip(ui::tooltip(if stepping { "Show in conversation" } else { "Jump to message" }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if find_in_conversation {
-                            this.reveal(ix, cx);
-                            // Keep typing / Enter in the field.
-                            this.query.update(cx, |q, cx| q.focus(window, cx));
+                        if stepping {
+                            this.reveal(ix, window, cx);
                         } else {
                             cx.emit(SearchEvent::Open { channel_id: cid.clone(), post_id: pid.clone() })
                         }
-                    })),
+                    }))
+                    .into_any_element(),
             );
         }
+        out.push(div().h(px(8.)).into_any_element());
         out
     }
 
@@ -802,17 +842,19 @@ impl Render for SearchPanel {
             Results::Files(f) => Some(format!("{} file{}", f.len(), if f.len() == 1 { "" } else { "s" }).into()),
             _ => None,
         };
-        let body: AnyElement = match &self.results {
-            Results::Loading => div().pt(px(8.)).flex().flex_col().children((0..5).map(ui::skeleton_row)).into_any_element(),
+        let body: Vec<AnyElement> = match &self.results {
+            Results::Loading => vec![div().pt(px(8.)).flex().flex_col().children((0..5).map(ui::skeleton_row)).into_any_element()],
             Results::Posts(ids) if !ids.is_empty() => {
                 let ids = ids.clone();
-                self.render_posts(&ids, cx).children(self.further_back(cx)).into_any_element()
+                let mut rows = self.render_posts(&ids, cx);
+                rows.extend(self.further_back(cx).map(IntoElement::into_any_element));
+                rows
             }
             Results::Files(files) if !files.is_empty() => {
                 let paged = matches!(self.scope, SearchScope::Channel(_));
                 let shown: Vec<FileInfo> = if paged { files.iter().take(self.files_shown).cloned().collect() } else { files.clone() };
                 let more = files.len().saturating_sub(shown.len());
-                self.render_files(&shown, cx)
+                vec![self.render_files(&shown, cx)
                     .when(more > 0, |d| {
                         d.child(
                             div().flex().justify_center().pb(px(12.)).child(
@@ -826,9 +868,9 @@ impl Render for SearchPanel {
                             ),
                         )
                     })
-                    .into_any_element()
+                    .into_any_element()]
             }
-            _ => self.empty(cx).children(self.further_back(cx)).into_any_element(),
+            _ => vec![self.empty(cx).children(self.further_back(cx)).into_any_element()],
         };
         let can_step = self.source == SearchSource::Messages && matches!(&self.results, Results::Posts(ids) if ids.len() > 1);
         let hints = (!self.hints.is_empty()).then(|| {
@@ -893,8 +935,8 @@ impl Render for SearchPanel {
                 .child(div().flex_1())
                 .when_some(count.clone(), |d, c| d.child(div().text_size(px(metrics::SMALL_FONT)).text_color(color(palette::MUTED)).child(c)))
                 .when(can_step, |d| {
-                    d.child(ui::icon_button_keys("find-prev", Ic::ChevronUp, "Previous match", "shift-enter").on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))))
-                        .child(ui::icon_button_keys("find-next", Ic::ChevronDown, "Next match", "enter").on_click(cx.listener(|this, _, _, cx| this.step(1, cx))))
+                    d.child(ui::icon_button_keys("find-prev", Ic::ChevronUp, "Previous match", "shift-enter").on_click(cx.listener(|this, _, window, cx| this.step(-1, window, cx))))
+                        .child(ui::icon_button_keys("find-next", Ic::ChevronDown, "Next match", "enter").on_click(cx.listener(|this, _, window, cx| this.step(1, window, cx))))
                 })
         });
 
@@ -922,15 +964,39 @@ impl Render for SearchPanel {
             )
             .when(has_field, |d| {
                 d.child(
-                    div().px(px(12.)).pt(px(10.)).pb(px(6.)).child(
-                        Input::new(&self.query).small().cleanable(true).prefix(icon(Ic::Search).with_size(px(14.)).text_color(color(palette::MUTED))),
-                    ),
+                    div()
+                        .px(px(12.))
+                        .pt(px(10.))
+                        .pb(px(6.))
+                        // ↑/↓ pick a suggestion (or step through the matches), Tab takes it, Esc
+                        // hides the suggestions.
+                        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| this.arrow(-1, window, cx)))
+                        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| this.arrow(1, window, cx)))
+                        .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                            if this.hints.is_empty() {
+                                cx.propagate();
+                            } else {
+                                let ix = this.hint_ix;
+                                this.apply_hint(ix, window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                            if this.hints.is_empty() {
+                                cx.propagate();
+                            } else {
+                                this.hints.clear();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(Input::new(&self.query).small().cleanable(true).prefix(icon(Ic::Search).with_size(px(14.)).text_color(color(palette::MUTED)))),
                 )
                 .children(hints)
                 .children(tabs)
             })
             .child(div().h(px(1.)).bg(color(palette::BORDER)))
-            .child(div().id("search-results").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body))
+            .child(div().id("search-results").flex_1().min_h_0().flex().flex_col().overflow_y_scroll().track_scroll(&self.scroll).children(body))
     }
 }
 
@@ -958,17 +1024,25 @@ impl LocalQuery {
         let mut words = Vec::new();
         for w in query.split_whitespace() {
             let lower = w.to_lowercase();
+            // A filter still being typed (`from:`, `on:2026-1`) is skipped until it is complete.
             if let Some(v) = lower.strip_prefix("from:") {
-                q.from.push(v.trim_start_matches('@').to_string());
+                let v = v.trim_start_matches('@');
+                if !v.is_empty() {
+                    q.from.push(v.to_string());
+                }
             } else if let Some(v) = lower.strip_prefix("in:") {
-                q.within.push(v.trim_start_matches('~').to_string());
+                let v = v.trim_start_matches('~');
+                if !v.is_empty() && v != "@" {
+                    q.within.push(v.to_string());
+                }
             } else if let Some(v) = lower.strip_prefix("on:") {
-                q.on = Some(v.to_string());
+                q.on = is_date(v).then(|| v.to_string());
             } else if let Some(v) = lower.strip_prefix("before:") {
-                q.before = Some(v.to_string());
+                q.before = is_date(v).then(|| v.to_string());
             } else if let Some(v) = lower.strip_prefix("after:") {
-                q.after = Some(v.to_string());
-            } else if let Some(v) = lower.strip_prefix('-').filter(|v| !v.is_empty()) {
+                q.after = is_date(v).then(|| v.to_string());
+            } else if lower == "-" {
+            } else if let Some(v) = lower.strip_prefix('-') {
                 q.exclude.push(v.trim_matches('"').to_string());
             } else {
                 words.push(lower);
@@ -978,6 +1052,23 @@ impl LocalQuery {
         let filtered = !(q.from.is_empty() && q.within.is_empty() && q.on.is_none() && q.before.is_none() && q.after.is_none());
         // Filters alone list everything that passes them (e.g. all of someone's messages).
         (!q.phrase.is_empty() || filtered).then_some(q)
+    }
+
+    /// The query for the server: the typed text without filters that are still incomplete
+    /// (the server rejects `on:` without a date).
+    fn server_terms(query: &str) -> String {
+        query
+            .split_whitespace()
+            .filter(|w| {
+                let lower = w.to_lowercase();
+                match lower.split_once(':') {
+                    Some(("on" | "before" | "after", v)) => is_date(v),
+                    Some(("from" | "in", v)) => !v.trim_start_matches(['@', '~']).is_empty(),
+                    _ => lower != "-",
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn matches(&self, e: &crate::session::PostEntry, state: &crate::session::ServerState) -> bool {
@@ -1018,6 +1109,12 @@ impl LocalQuery {
     }
 }
 
+/// `YYYY-MM-DD`.
+fn is_date(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
 /// `text` contains `phrase` (lowercase), ignoring case and how the spaces run.
 fn text_matches(text: &str, phrase: &str) -> bool {
     !phrase.is_empty() && text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().contains(phrase)
@@ -1040,6 +1137,69 @@ mod local_search_tests {
         // A single letter or part of a word is found too.
         assert!(text_matches("deployment", &phrase("ploy")));
         assert!(LocalQuery::parse("   ").is_none());
+    }
+
+    /// A DM between me and bruno with one plain and one decrypted message, plus a channel
+    /// message from me.
+    fn state() -> crate::session::ServerState {
+        use crate::session::{PostEntry, Revealed, ServerState, Trust};
+        use mm_api::models::{Channel, ChannelType, Post, User};
+        let mut st = ServerState { me: "me".into(), ..Default::default() };
+        for (id, name) in [("me", "alex"), ("b", "bruno")] {
+            st.users.insert(id.into(), User { id: id.into(), username: name.into(), ..Default::default() });
+        }
+        st.channels.insert("dm".into(), Channel { id: "dm".into(), kind: ChannelType::Direct, name: "b__me".into(), ..Default::default() });
+        st.channels.insert("dev".into(), Channel { id: "dev".into(), kind: ChannelType::Open, name: "dev".into(), display_name: "Dev".into(), ..Default::default() });
+        let day = 86_400_000;
+        let now = crate::session::now_ms();
+        let mut add = |id: &str, ch: &str, user: &str, at: i64, text: &str, encrypted: bool| {
+            let mut post = Post { id: id.into(), channel_id: ch.into(), user_id: user.into(), create_at: at, message: text.into(), ..Default::default() };
+            let mut entry = if encrypted {
+                post.message = "(encrypted)".into();
+                post.props.insert(mm_api::models::E2EE_PROP.into(), "x".into());
+                let mut e = PostEntry::sent(post);
+                e.revealed = Some(Revealed::Text { text: text.into(), files: vec![], verified: Trust::Trusted });
+                e
+            } else {
+                PostEntry::sent(post)
+            };
+            entry.unsealed = false;
+            st.posts.insert(id.into(), entry);
+        };
+        add("p1", "dm", "b", now, "oh I have barely any channels", true);
+        add("p2", "dm", "me", now, "plain words here", false);
+        add("p3", "dev", "me", now - 3 * day, "barely deployed", false);
+        st
+    }
+
+    fn found(st: &crate::session::ServerState, query: &str) -> Vec<String> {
+        let q = LocalQuery::parse(query).unwrap();
+        let mut ids: Vec<String> = st.posts.iter().filter(|(_, e)| q.matches(e, st)).map(|(id, _)| id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn decrypted_messages_are_found_with_filters() {
+        let st = state();
+        let today = crate::ui::time::iso_date(crate::session::now_ms());
+        assert_eq!(found(&st, "barely"), vec!["p1", "p3"]);
+        assert_eq!(found(&st, "from:bruno barely"), vec!["p1"]);
+        assert_eq!(found(&st, "from:@Bruno"), vec!["p1"]);
+        assert_eq!(found(&st, &format!("on:{today} barely")), vec!["p1"]);
+        assert_eq!(found(&st, &format!("before:{today} barely")), vec!["p3"]);
+        assert_eq!(found(&st, "in:dev barely"), vec!["p3"]);
+        assert_eq!(found(&st, "in:@bruno"), vec!["p1", "p2"]);
+        assert_eq!(found(&st, "barely -deployed"), vec!["p1"]);
+        // A filter still being typed doesn't empty the results.
+        assert_eq!(found(&st, "barely from:"), vec!["p1", "p3"]);
+        assert_eq!(found(&st, "barely on:2026-1"), vec!["p1", "p3"]);
+    }
+
+    #[test]
+    fn incomplete_filters_are_not_sent_to_the_server() {
+        assert_eq!(LocalQuery::server_terms("amper on: from:@ in:~ before:2026-12"), "amper");
+        assert_eq!(LocalQuery::server_terms("from:bruno on:2026-12-21 amper"), "from:bruno on:2026-12-21 amper");
     }
 
     #[test]
