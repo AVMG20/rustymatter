@@ -5,15 +5,19 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::Sizable as _;
+use gpui_component::button::ButtonVariants as _;
 
 use crate::conversation::{CompactOptions, affects_lists, compact_post, query_words};
-use crate::session::{FileInfo, Id, Session, SessionEvent};
+use crate::session::{FileInfo, Id, ImageKey, ImageState, Session, SessionEvent};
 use crate::theme::{color, metrics, palette};
 use crate::ui::{self, Ic, icon, time};
 
 /// Results of only emoji show them large, a step below the conversation's 48 px to suit the
 /// narrower panel and its compact rows.
 const SEARCH_JUMBO_EMOJI: f32 = 32.;
+
+/// Files listed at a time in a conversation's Files tab ("Show more" adds as many).
+const FILES_PAGE: usize = 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SearchScope {
@@ -36,6 +40,8 @@ pub enum SearchSource {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SearchEvent {
     Open { channel_id: Id, post_id: Id },
+    /// Find in conversation: show this match without leaving the search field.
+    Reveal { channel_id: Id, post_id: Id },
     Close,
 }
 
@@ -66,6 +72,18 @@ pub struct SearchPanel {
     /// Field text of the last search run: no hints for it until the field is edited.
     ran_text: Option<String>,
     hint_ix: usize,
+    /// Message search: matches among the messages loaded in the app (the only way to find
+    /// encrypted ones) and the server's, merged into `results`.
+    local_ids: Vec<Id>,
+    server_ids: Vec<Id>,
+    server_pending: bool,
+    server_error: Option<String>,
+    /// The match shown in the conversation (Enter / ⇧Enter step through them).
+    current: Option<usize>,
+    /// Files tab of a conversation: its files, newest first (filtered by name as you type),
+    /// and how many are shown.
+    conversation_files: Option<Vec<FileInfo>>,
+    files_shown: usize,
     task: Option<Task<()>>,
     scroll: ScrollHandle,
     _subs: Vec<Subscription>,
@@ -113,6 +131,10 @@ impl SearchPanel {
             cx.subscribe_in(&query, window, Self::query_event),
             cx.subscribe(&session, |this: &mut Self, _, event: &SessionEvent, cx| {
                 if affects_lists(event) && !matches!(this.results, Results::Idle) {
+                    // New or older messages loaded (or decrypted): look through them too.
+                    if this.source == SearchSource::Messages && matches!(event, SessionEvent::Posts { .. }) {
+                        this.refresh_local(cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -128,6 +150,13 @@ impl SearchPanel {
             hints: Vec::new(),
             ran_text: None,
             hint_ix: 0,
+            local_ids: Vec::new(),
+            server_ids: Vec::new(),
+            server_pending: false,
+            server_error: None,
+            current: None,
+            conversation_files: None,
+            files_shown: FILES_PAGE,
             task: None,
             scroll: ScrollHandle::new(),
             _subs: subs,
@@ -183,14 +212,22 @@ impl SearchPanel {
         match event {
             InputEvent::Change => {
                 self.update_hints(cx);
+                // Search as you type; the server is asked once typing pauses.
+                if self.ran_text.as_deref() != Some(self.query.read(cx).value().as_ref()) {
+                    self.search(true, cx);
+                }
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } => {
-                if self.hints.is_empty() || self.hint_is_noop(cx) {
-                    self.run(cx);
-                } else {
+            InputEvent::PressEnter { shift, .. } => {
+                if !self.hints.is_empty() && !self.hint_is_noop(cx) {
                     let ix = self.hint_ix;
                     self.apply_hint(ix, window, cx);
+                } else if self.source == SearchSource::Messages && self.ran_text.as_deref() == Some(self.query.read(cx).value().as_ref()) && matches!(&self.results, Results::Posts(ids) if !ids.is_empty()) {
+                    // Like find on a page: Enter goes to the next match, ⇧Enter back.
+                    self.step(if *shift { -1 } else { 1 }, cx);
+                } else {
+                    self.run(cx);
+                    self.current = None;
                 }
             }
             _ => {}
@@ -198,52 +235,227 @@ impl SearchPanel {
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
-        let mut terms = self.query.read(cx).value().trim().to_string();
-        if self.has_field() && terms.is_empty() {
-            self.results = Results::Idle;
+        self.search(false, cx);
+    }
+
+    /// Runs the search for the field (or loads the list). Message searches show the matches
+    /// among loaded messages at once and add the server's; `delay` waits for typing to pause
+    /// before asking the server.
+    fn search(&mut self, delay: bool, cx: &mut Context<Self>) {
+        let text = self.query.read(cx).value().trim().to_string();
+        self.hints.retain(|_| delay);
+        // A conversation's files: its latest ones right away, narrowed by name as you type.
+        if let (SearchSource::Files, SearchScope::Channel(id)) = (self.source, &self.scope) {
+            self.files_shown = FILES_PAGE;
+            if self.conversation_files.is_some() {
+                self.filter_files(cx);
+                return;
+            }
+            self.results = Results::Loading;
+            let task = self.session.update(cx, |s, cx| s.channel_files(id, cx));
+            self.task = Some(cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| {
+                    this.task = None;
+                    match result {
+                        Ok(mut files) => {
+                            files.sort_by_key(|f| std::cmp::Reverse(f.create_at));
+                            this.conversation_files = Some(files);
+                            this.filter_files(cx);
+                        }
+                        Err(e) => this.results = Results::Failed(format!("{e:#}")),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
             cx.notify();
             return;
         }
+        if self.has_field() && text.is_empty() {
+            self.results = Results::Idle;
+            self.last_query.clear();
+            self.local_ids.clear();
+            self.server_ids.clear();
+            self.server_pending = false;
+            self.task = None;
+            cx.notify();
+            return;
+        }
+        let mut terms = text.clone();
+        let mut only_channel: Option<Id> = None;
         if let (SearchScope::Channel(id), SearchSource::Messages | SearchSource::Files) = (&self.scope, self.source) {
             if !terms.contains("in:") {
-                let name = self.session.read(cx).state.channels.get(id).map(|c| c.name.clone()).unwrap_or_default();
-                if !name.is_empty() {
-                    terms = format!("in:{name} {terms}");
+                let state = &self.session.read(cx).state;
+                match state.channels.get(id) {
+                    // DMs are `in:@name` on the server; group messages have no usable name, so
+                    // the team's results are narrowed to this conversation instead.
+                    Some(c) if c.kind.is_dm_or_gm() => match state.dm_peer(id) {
+                        Some(peer) => terms = format!("in:@{} {terms}", peer.username),
+                        None => only_channel = Some(id.clone()),
+                    },
+                    Some(c) if !c.name.is_empty() => terms = format!("in:{} {terms}", c.name),
+                    _ => {}
                 }
             }
         }
         self.last_query = terms.clone();
-        self.results = Results::Loading;
-        self.hints.clear();
+        self.current = None;
+        if !delay {
+            self.hints.clear();
+        }
         self.ran_text = Some(self.query.read(cx).value().to_string());
         let team = self.team_id(cx);
         let channel = self.channel.clone().unwrap_or_default();
         let source = self.source;
-        let pending = self.session.update(cx, |s, cx| match source {
-            SearchSource::Messages => Pending::Posts(s.search_posts(team, terms, cx)),
-            SearchSource::Files => Pending::Files(s.search_files(team, terms, cx)),
-            SearchSource::Mentions => Pending::Posts(s.recent_mentions(cx)),
-            SearchSource::Saved => Pending::Posts(s.saved(cx)),
-            SearchSource::Pinned => Pending::Posts(s.pinned_posts(&channel, cx)),
-            SearchSource::ChannelFiles => Pending::Files(s.channel_files(&channel, cx)),
-        });
+        if source == SearchSource::Messages {
+            self.server_ids.clear();
+            self.server_error = None;
+            self.server_pending = true;
+            self.refresh_local(cx);
+        } else {
+            self.results = Results::Loading;
+        }
+        let session = self.session.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
+            if delay {
+                cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+            }
+            let pending = session.update(cx, |s, cx| match source {
+                SearchSource::Messages => Pending::Posts(s.search_posts(team, terms, cx)),
+                SearchSource::Files => Pending::Files(s.search_files(team, terms, cx)),
+                SearchSource::Mentions => Pending::Posts(s.recent_mentions(cx)),
+                SearchSource::Saved => Pending::Posts(s.saved(cx)),
+                SearchSource::Pinned => Pending::Posts(s.pinned_posts(&channel, cx)),
+                SearchSource::ChannelFiles => Pending::Files(s.channel_files(&channel, cx)),
+            });
             let results = match pending {
                 Pending::Posts(t) => t.await.map(Results::Posts),
                 Pending::Files(t) => t.await.map(Results::Files),
             };
             this.update(cx, |this, cx| {
-                this.results = results.unwrap_or_else(|e| Results::Failed(format!("{e:#}")));
-                if let Results::Posts(ids) = &mut this.results {
-                    let state = &this.session.read(cx).state;
-                    ids.sort_by_key(|id| std::cmp::Reverse(state.post(id).map(|e| e.post.create_at).unwrap_or(0)));
-                }
                 this.task = None;
+                if source == SearchSource::Messages {
+                    this.server_pending = false;
+                    match results {
+                        Ok(Results::Posts(ids)) => {
+                            let state = &this.session.read(cx).state;
+                            this.server_ids = ids
+                                .into_iter()
+                                .filter(|id| only_channel.as_ref().is_none_or(|c| state.post(id).is_some_and(|e| &e.post.channel_id == c)))
+                                .collect();
+                        }
+                        Ok(_) => {}
+                        Err(e) => this.server_error = Some(format!("{e:#}")),
+                    }
+                    this.compose(cx);
+                } else {
+                    this.results = results.unwrap_or_else(|e| Results::Failed(format!("{e:#}")));
+                    if let Results::Posts(ids) = &mut this.results {
+                        let state = &this.session.read(cx).state;
+                        ids.sort_by_key(|id| std::cmp::Reverse(state.post(id).map(|e| e.post.create_at).unwrap_or(0)));
+                    }
+                }
                 cx.notify();
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    fn filter_files(&mut self, cx: &mut Context<Self>) {
+        let q = self.query.read(cx).value().trim().to_lowercase();
+        let files = self.conversation_files.clone().unwrap_or_default();
+        self.results = Results::Files(files.into_iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).collect());
+        cx.notify();
+    }
+
+    /// Shows the next (`1`) or previous (`-1`) match in the conversation.
+    fn step(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let Results::Posts(ids) = &self.results else { return };
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len() as i32;
+        let ix = match self.current {
+            None if dir > 0 => 0,
+            None => n - 1,
+            Some(i) => (i as i32 + dir).rem_euclid(n),
+        } as usize;
+        self.reveal(ix, cx);
+    }
+
+    fn reveal(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Results::Posts(ids) = &self.results else { return };
+        let Some(post_id) = ids.get(ix).cloned() else { return };
+        let Some(channel_id) = self.session.read(cx).state.post(&post_id).map(|e| e.post.channel_id.clone()) else { return };
+        self.current = Some(ix);
+        self.scroll.scroll_to_item(ix);
+        cx.emit(SearchEvent::Reveal { channel_id, post_id });
+        cx.notify();
+    }
+
+    /// The conversation has older messages that are not loaded yet, and some of it is
+    /// encrypted (which the server can't search).
+    fn can_search_further(&self, cx: &App) -> bool {
+        let SearchScope::Channel(id) = &self.scope else { return false };
+        let state = &self.session.read(cx).state;
+        state.timeline(id).is_some_and(|t| t.has_older && !t.loading_older)
+            && state.posts.values().any(|e| &e.post.channel_id == id && e.post.is_encrypted())
+    }
+
+    /// Recomputes the matches among loaded messages and the merged list.
+    fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        let text = self.query.read(cx).value().trim().to_string();
+        // Filters (from:, on:, …) are the server's job; plain words are matched here too.
+        let phrase = find_phrase(&text);
+        self.local_ids = match &phrase {
+            Some(p) => self.local_matches(p, cx),
+            None => Vec::new(),
+        };
+        self.compose(cx);
+    }
+
+    fn compose(&mut self, cx: &mut Context<Self>) {
+        let mut ids = self.server_ids.clone();
+        let seen: std::collections::HashSet<Id> = ids.iter().cloned().collect();
+        ids.extend(self.local_ids.iter().filter(|id| !seen.contains(*id)).cloned());
+        let state = &self.session.read(cx).state;
+        ids.sort_by_key(|id| std::cmp::Reverse(state.post(id).map(|e| e.post.create_at).unwrap_or(0)));
+        // Keep showing the same match when more results come in.
+        let current = self.current.and_then(|i| match &self.results {
+            Results::Posts(old) => old.get(i).cloned(),
+            _ => None,
+        });
+        self.current = current.and_then(|id| ids.iter().position(|x| *x == id));
+        self.results = match (&self.server_error, ids.is_empty()) {
+            (_, false) => Results::Posts(ids),
+            _ if self.server_pending => Results::Loading,
+            (Some(err), true) => Results::Failed(err.clone()),
+            (None, true) => Results::Posts(ids),
+        };
+    }
+
+    /// Loaded messages in this panel's scope whose shown text (decrypted for E2EE) contains
+    /// `phrase` (lowercase), like find on a page.
+    fn local_matches(&self, phrase: &str, cx: &App) -> Vec<Id> {
+        let state = &self.session.read(cx).state;
+        state
+            .posts
+            .iter()
+            .filter(|(_, e)| e.post.delete_at == 0 && !e.post.is_system() && !e.unsealed)
+            .filter(|(_, e)| match &self.scope {
+                SearchScope::Channel(c) => &e.post.channel_id == c,
+                // A team search covers its channels and the DMs / group messages.
+                SearchScope::Team(t) => {
+                    let team = state.channel_team(&e.post.channel_id);
+                    team.is_empty() || team == t.as_str()
+                }
+                SearchScope::All => true,
+            })
+            .filter(|(_, e)| !(e.post.is_encrypted() && e.revealed.is_none()) && text_matches(e.text(), phrase))
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     // ------------------------------------------------------------------ filter hints
@@ -300,19 +512,23 @@ impl SearchPanel {
                 Hint { insert: format!("{prefix}{today} "), label: format!("{prefix}{today}"), detail: "Today".into() },
                 Hint { insert: format!("{prefix}{yesterday} "), label: format!("{prefix}{yesterday}"), detail: "Yesterday".into() },
             ];
-        } else {
-            for (f, d) in [
-                ("from:", "Messages from a person"),
-                ("in:", "Messages in a channel"),
-                ("on:", "On a date (YYYY-MM-DD)"),
-                ("before:", "Before a date"),
-                ("after:", "After a date"),
-            ] {
-                if f.starts_with(word.as_str()) && word.len() < f.len() {
-                    self.hints.push(Hint { insert: f.to_string(), label: f.to_string(), detail: d.to_string() });
-                }
-            }
         }
+        // Plain words get no suggestions: filters come from the chips under the field.
+    }
+
+    /// Adds a filter (`from:`, `on:`, …) at the end of the field and shows its suggestions.
+    fn add_filter(&mut self, filter: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.query.read(cx).value().trim_end().to_string();
+        let new = if text.is_empty() { filter.to_string() } else { format!("{text} {filter}") };
+        let end = new.len();
+        self.query.update(cx, |q, cx| {
+            q.set_value(new, window, cx);
+            q.set_selected_range(end..end, cx);
+            q.focus(window, cx);
+        });
+        self.ran_text = None;
+        self.update_hints(cx);
+        cx.notify();
     }
 
     /// Enter must run the search when the highlighted hint would not change the text
@@ -341,7 +557,13 @@ impl SearchPanel {
     // ------------------------------------------------------------------ render
 
     fn render_posts(&self, ids: &[Id], cx: &mut Context<Self>) -> Div {
-        let opts = CompactOptions { show_channel: false, highlight: query_words(&self.last_query), max_chars: 400, jumbo: Some(SEARCH_JUMBO_EMOJI) };
+        let typed = self.query.read(cx).value().to_string();
+        let highlight = match find_phrase(&typed) {
+            Some(p) if self.source == SearchSource::Messages => vec![p],
+            _ => query_words(&self.last_query),
+        };
+        let opts = CompactOptions { show_channel: false, highlight, max_chars: 400, jumbo: Some(SEARCH_JUMBO_EMOJI) };
+        let find_in_conversation = matches!(self.scope, SearchScope::Channel(_)) && self.source == SearchSource::Messages;
         let mut out = div().flex().flex_col().pb(px(8.));
         let mut last_channel: Option<Id> = None;
         for (ix, id) in ids.iter().enumerate() {
@@ -377,6 +599,7 @@ impl SearchPanel {
             }
             let row = compact_post(&self.session, id, &opts, cx);
             let (cid, pid) = (channel_id.clone(), id.clone());
+            let current = self.current == Some(ix);
             out = out.child(
                 div()
                     .id(("result", ix))
@@ -385,10 +608,19 @@ impl SearchPanel {
                     .py(px(6.))
                     .rounded(px(4.))
                     .cursor_pointer()
+                    .when(current, |d| d.bg(color(palette::SELECTED)))
                     .hover(|s| s.bg(color(palette::HOVER)))
                     .child(row)
-                    .tooltip(ui::tooltip("Jump to message"))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SearchEvent::Open { channel_id: cid.clone(), post_id: pid.clone() }))),
+                    .tooltip(ui::tooltip("Show in conversation"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if find_in_conversation {
+                            this.reveal(ix, cx);
+                            // Keep typing / Enter in the field.
+                            this.query.update(cx, |q, cx| q.focus(window, cx));
+                        } else {
+                            cx.emit(SearchEvent::Open { channel_id: cid.clone(), post_id: pid.clone() })
+                        }
+                    })),
             );
         }
         out
@@ -403,19 +635,45 @@ impl SearchPanel {
             };
             let (cid, pid, fid) = (f.channel_id.clone(), f.post_id.clone(), f.id.clone());
             let session = self.session.clone();
+            // Images show their thumbnail (it loads in the background; the icon stands in).
+            let thumb = (f.has_preview_image || f.mime_type.starts_with("image/"))
+                .then(|| self.session.update(cx, |s, cx| s.image(ImageKey::FileThumb(f.id.clone()), cx)))
+                .and_then(|state| match state {
+                    ImageState::Ready(path) => Some(path),
+                    _ => None,
+                });
+            let preview: AnyElement = match thumb {
+                // On a tile, so tiny or transparent images still show where they are.
+                Some(path) => div()
+                    .size(px(36.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(color(palette::HOVER))
+                    .child(img(path).size_full().object_fit(ObjectFit::Cover))
+                    .into_any_element(),
+                None => div()
+                    .size(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Ic::for_file(&f.extension, &f.mime_type)).with_size(px(22.)).text_color(color(palette::MUTED_2)))
+                    .into_any_element(),
+            };
             out = out.child(
                 div()
                     .id(("file", ix))
                     .mx(px(6.))
                     .px(px(8.))
-                    .h(px(48.))
+                    .h(px(52.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|s| s.bg(color(palette::HOVER)))
-                    .child(icon(Ic::for_file(&f.extension, &f.mime_type)).with_size(px(22.)).text_color(color(palette::MUTED_2)))
+                    .child(preview)
                     .child(
                         div()
                             .flex_1()
@@ -453,28 +711,96 @@ impl SearchPanel {
         out
     }
 
-    fn empty(&self, cx: &App) -> Div {
-        let encrypted_dm = matches!(&self.scope, SearchScope::Channel(id) if self.session.read(cx).state.channels.get(id).is_some_and(|c| c.kind.is_dm_or_gm()));
-        let filters = "Filters: from:@name in:~channel on:/before:/after:YYYY-MM-DD, -exclude, \"exact phrase\", #hashtag.";
+    fn empty(&self, cx: &mut Context<Self>) -> Div {
+        let in_conversation = matches!(self.scope, SearchScope::Channel(_));
         let (ic, title, body): (Ic, &str, String) = match (&self.results, self.source) {
-            (Results::Idle, _) if encrypted_dm => (Ic::Search, "Search messages", format!("Encrypted messages can't be searched on the server. {filters}")),
-            (Results::Idle, _) => (Ic::Search, "Search messages", filters.into()),
+            (Results::Idle, SearchSource::Files) => (Ic::Paperclip, "Find files", "Type part of a file name.".into()),
+            (Results::Files(_), SearchSource::Files) if !self.query.read(cx).value().trim().is_empty() => (Ic::Paperclip, "No files", "No file names match that.".into()),
+            (Results::Idle, _) => {
+                let (title, body) = if in_conversation {
+                    ("Find in this conversation", "Type a word or part of a sentence; matches show as you type. Enter jumps to the next one, ⇧Enter to the previous.")
+                } else {
+                    ("Search messages", "Type a word or part of a sentence; matches show as you type.")
+                };
+                return ui::empty_state(Ic::Search, title, body).child(self.filter_chips(cx));
+            }
             (Results::Failed(err), _) => (Ic::Warning, "Search failed", err.clone()),
             (_, SearchSource::Mentions) => (Ic::At, "No mentions yet", "Messages that mention you show up here.".into()),
             (_, SearchSource::Saved) => (Ic::Bookmark, "No saved messages", "Save a message from its hover toolbar (S) to find it here.".into()),
             (_, SearchSource::Pinned) => (Ic::Pin, "No pinned messages", "Pin important messages to keep them at hand for everyone.".into()),
             (_, SearchSource::ChannelFiles | SearchSource::Files) => (Ic::Paperclip, "No files", String::new()),
-            _ if encrypted_dm => (Ic::Search, "No results", "Encrypted messages can't be searched on the server.".into()),
-            _ => (Ic::Search, "No results", "Try different words or fewer filters.".into()),
+            _ => (Ic::Search, "Nothing found", "Check the spelling or try fewer words.".into()),
         };
         ui::empty_state(ic, title, body)
+    }
+
+    /// Buttons that add a filter, so nobody has to know the `from:` / `on:` syntax.
+    fn filter_chips(&self, cx: &mut Context<Self>) -> Div {
+        let chip = |id: &'static str, label: &'static str, filter: &'static str, cx: &mut Context<Self>| {
+            gpui_component::button::Button::new(id)
+                .label(label)
+                .small()
+                .ghost()
+                .on_click(cx.listener(move |this, _, window, cx| this.add_filter(filter, window, cx)))
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(4.))
+            .mt(px(10.))
+            .child(chip("filter-from", "From someone", "from:", cx))
+            .child(chip("filter-on", "On a date", "on:", cx))
+            .child(chip("filter-before", "Before", "before:", cx))
+            .child(chip("filter-after", "After", "after:", cx))
+    }
+}
+
+impl SearchPanel {
+    /// "Search older messages" under the results of an encrypted conversation.
+    fn further_back(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.source != SearchSource::Messages || matches!(self.results, Results::Idle) || !self.can_search_further(cx) {
+            return None;
+        }
+        let SearchScope::Channel(id) = &self.scope else { return None };
+        let id = id.clone();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(
+                    div()
+                        .text_size(px(metrics::SMALL_FONT))
+                        .text_color(color(palette::MUTED))
+                        .text_center()
+                        .child("Encrypted messages are only found once they're loaded."),
+                )
+                .child(
+                    gpui_component::button::Button::new("search-older")
+                        .label("Search older messages")
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let id = id.clone();
+                            this.session.update(cx, |s, cx| s.load_older(&id, cx));
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 }
 
 impl Render for SearchPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let searching = self.server_pending && self.source == SearchSource::Messages;
         let count: Option<SharedString> = match &self.results {
+            Results::Posts(ids) if self.current.is_some() => Some(format!("{} of {}", self.current.unwrap_or(0) + 1, ids.len()).into()),
+            Results::Posts(ids) if searching => Some(format!("{} so far…", ids.len()).into()),
             Results::Posts(ids) => Some(format!("{} result{}", ids.len(), if ids.len() == 1 { "" } else { "s" }).into()),
+            Results::Files(f) if f.is_empty() => None,
             Results::Files(f) => Some(format!("{} file{}", f.len(), if f.len() == 1 { "" } else { "s" }).into()),
             _ => None,
         };
@@ -482,14 +808,31 @@ impl Render for SearchPanel {
             Results::Loading => div().pt(px(8.)).flex().flex_col().children((0..5).map(ui::skeleton_row)).into_any_element(),
             Results::Posts(ids) if !ids.is_empty() => {
                 let ids = ids.clone();
-                self.render_posts(&ids, cx).into_any_element()
+                self.render_posts(&ids, cx).children(self.further_back(cx)).into_any_element()
             }
             Results::Files(files) if !files.is_empty() => {
-                let files = files.clone();
-                self.render_files(&files, cx).into_any_element()
+                let paged = matches!(self.scope, SearchScope::Channel(_));
+                let shown: Vec<FileInfo> = if paged { files.iter().take(self.files_shown).cloned().collect() } else { files.clone() };
+                let more = files.len().saturating_sub(shown.len());
+                self.render_files(&shown, cx)
+                    .when(more > 0, |d| {
+                        d.child(
+                            div().flex().justify_center().pb(px(12.)).child(
+                                gpui_component::button::Button::new("files-more")
+                                    .label(format!("Show more ({more})"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.files_shown += FILES_PAGE;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    })
+                    .into_any_element()
             }
-            _ => self.empty(cx).into_any_element(),
+            _ => self.empty(cx).children(self.further_back(cx)).into_any_element(),
         };
+        let can_step = self.source == SearchSource::Messages && matches!(&self.results, Results::Posts(ids) if ids.len() > 1);
         let hints = (!self.hints.is_empty()).then(|| {
             div()
                 .mx(px(10.))
@@ -551,6 +894,10 @@ impl Render for SearchPanel {
                 })))
                 .child(div().flex_1())
                 .when_some(count.clone(), |d, c| d.child(div().text_size(px(metrics::SMALL_FONT)).text_color(color(palette::MUTED)).child(c)))
+                .when(can_step, |d| {
+                    d.child(ui::icon_button_keys("find-prev", Ic::ChevronUp, "Previous match", "shift-enter").on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))))
+                        .child(ui::icon_button_keys("find-next", Ic::ChevronDown, "Next match", "enter").on_click(cx.listener(|this, _, _, cx| this.step(1, cx))))
+                })
         });
 
         div()
@@ -586,5 +933,38 @@ impl Render for SearchPanel {
             })
             .child(div().h(px(1.)).bg(color(palette::BORDER)))
             .child(div().id("search-results").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body))
+    }
+}
+
+/// The text to find in messages for a typed query: the whole query, lowercase, with runs of
+/// spaces collapsed. `None` when it uses filters (`from:`, `on:`, …), which only the server
+/// understands.
+fn find_phrase(query: &str) -> Option<String> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() || words.iter().any(|w| w.contains(':')) {
+        return None;
+    }
+    Some(words.join(" ").trim_matches('"').to_lowercase())
+}
+
+/// `text` contains `phrase` (lowercase), ignoring case and how the spaces run.
+fn text_matches(text: &str, phrase: &str) -> bool {
+    !phrase.is_empty() && text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().contains(phrase)
+}
+
+#[cfg(test)]
+mod local_search_tests {
+    use super::{find_phrase, text_matches};
+
+    #[test]
+    fn finds_the_phrase_like_find_on_a_page() {
+        let p = find_phrase("group  Chats").unwrap();
+        assert!(text_matches("we should really have group chats for this", &p));
+        assert!(text_matches("group\nchats", &p));
+        assert!(!text_matches("chats in a group", &p));
+        // A single letter or part of a word is found too.
+        assert!(text_matches("deployment", &find_phrase("ploy").unwrap()));
+        assert!(find_phrase("from:bruno hello").is_none());
+        assert!(find_phrase("   ").is_none());
     }
 }

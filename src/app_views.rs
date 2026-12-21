@@ -116,6 +116,7 @@ pub fn search(
     view.read(cx).focus_handle(cx).focus(window, cx);
     subs.push(cx.subscribe_in(&view, window, |this, _, ev: &SearchEvent, window, cx| match ev.clone() {
         SearchEvent::Open { channel_id, post_id } => this.open_post(&channel_id, &post_id, window, cx),
+        SearchEvent::Reveal { channel_id, post_id } => this.reveal_post(&channel_id, &post_id, window, cx),
         SearchEvent::Close => this.close_panel(window, cx),
     }));
     view.into()

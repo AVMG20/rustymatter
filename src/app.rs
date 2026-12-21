@@ -395,9 +395,19 @@ impl Shell {
         let mut subs = vec![cx.subscribe_in(&header, window, Self::on_header)];
         let (view, focus) = crate::app_views::conversation(self, &session, channel_id, &mut subs, window, cx);
         self.main = Main::Channel { id: channel_id.to_string(), header, view, focus, _subs: subs };
-        // Panels that belong to the previous conversation close; global ones stay.
-        if self.panel.as_ref().is_some_and(|p| !matches!(p.kind, PanelKind::SearchAll | PanelKind::Mentions | PanelKind::Saved)) {
-            self.panel = None;
+        // The right panel stays open until it is closed: one about the previous conversation
+        // (info, members, pinned, files, find) now shows the same for this one; threads and the
+        // global lists stay as they are.
+        match self.panel.as_ref().map(|p| p.kind) {
+            Some(PanelKind::Members | PanelKind::Profile) => {
+                self.panel = None;
+                self.open_panel(PanelKind::Members, window, cx);
+            }
+            Some(kind @ (PanelKind::Pinned | PanelKind::Files | PanelKind::SearchChannel)) => {
+                self.panel = None;
+                self.open_panel(kind, window, cx);
+            }
+            _ => {}
         }
         self.last_channel_set(self.session_ix, self.team.clone(), channel_id, cx);
         self.push_history(Nav::Channel(self.session_ix, self.team.clone(), channel_id.to_string()));
@@ -607,6 +617,15 @@ impl Shell {
         self.open_channel(channel_id, window, cx);
         if let Main::Channel { view, .. } = &self.main {
             crate::app_views::scroll_to_post(view, post_id, cx);
+        }
+    }
+
+    /// Scrolls to a message of the open conversation and flashes it, leaving focus where it is
+    /// (find in conversation); other conversations open as with [`open_post`](Self::open_post).
+    pub fn reveal_post(&mut self, channel_id: &str, post_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.main {
+            Main::Channel { id, view, .. } if id == channel_id => crate::app_views::scroll_to_post(view, post_id, cx),
+            _ => self.open_post(channel_id, post_id, window, cx),
         }
     }
 

@@ -548,7 +548,7 @@ impl DemoRoot {
         let channel = Some(self.channel.clone());
         let view = cx.new(|cx| SearchPanel::with_source(self.session.clone(), scope, source, channel, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, event: &SearchEvent, window, cx| match event {
-            SearchEvent::Open { channel_id, post_id } => {
+            SearchEvent::Open { channel_id, post_id } | SearchEvent::Reveal { channel_id, post_id } => {
                 this.open_channel(channel_id.clone(), window, cx);
                 if let Some(v) = &this.conversation {
                     let id = post_id.clone();
