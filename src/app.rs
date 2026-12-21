@@ -665,8 +665,13 @@ impl Shell {
     }
 
     pub fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_login_for(None, window, cx);
+    }
+
+    /// The sign-in screen; with `server`, already at that server's sign-in methods.
+    pub fn open_login_for(&mut self, server: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let mut subs = Vec::new();
-        let view = crate::app_views::login(self, &mut subs, window, cx);
+        let view = crate::app_views::login(self, server, &mut subs, window, cx);
         self.overlay = Some((view, subs));
         cx.notify();
     }
@@ -920,7 +925,10 @@ impl Shell {
         match ev {
             SessionEvent::Notify(notice) => ui::Toast::show(notice, window, cx),
             SessionEvent::Connection => cx.notify(),
-            SessionEvent::AuthExpired => self.open_login(window, cx),
+            SessionEvent::AuthExpired => {
+                let url = session.read(cx).state.server.url.clone();
+                self.open_login_for(Some(&url), window, cx)
+            }
             SessionEvent::Sidebar => {
                 // First data after connecting: pick a team / conversation if nothing is open yet.
                 let st = &session.read(cx).state;

@@ -4,7 +4,7 @@ exclude = ["vendor/gpui_platform_apple"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "MIT"
 
@@ -45,6 +45,11 @@ dirs = "6"
 # build.rs: icon and version info in Windows builds (the same crate GPUI uses for its manifest).
 [build-dependencies]
 embed-resource = "3"
+
+# Web-page sign-in (web_login.rs): a webview created only while its login window is open.
+# Not on Linux, where wry would pull in WebKitGTK; there the login page opens in the browser.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+wry = { version = "0.57", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

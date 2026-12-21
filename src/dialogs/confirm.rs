@@ -78,7 +78,7 @@ pub fn open_sign_out(session: &Entity<Session>, window: &mut Window, cx: &mut Ap
         "You'll stop receiving messages and notifications from this server until you sign in again. Your drafts and cached messages stay on this Mac.",
         "Sign out",
         true,
-        move |_, cx| session.update(cx, |s, cx| s.logout(cx)),
+        move |_, cx| session.update(cx, |s, cx| s.sign_out(cx)),
         window,
         cx,
     );

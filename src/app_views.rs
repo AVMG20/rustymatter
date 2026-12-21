@@ -128,8 +128,11 @@ pub fn set_search_query(view: &AnyView, terms: &str, window: &mut Window, cx: &m
     }
 }
 
-pub fn login(_: &mut Shell, subs: &mut Vec<Subscription>, window: &mut Window, cx: &mut Context<Shell>) -> AnyView {
-    let view = cx.new(|cx| LoginView::new(window, cx));
+pub fn login(_: &mut Shell, server: Option<&str>, subs: &mut Vec<Subscription>, window: &mut Window, cx: &mut Context<Shell>) -> AnyView {
+    let view = cx.new(|cx| match server {
+        Some(url) => LoginView::for_server(url, window, cx),
+        None => LoginView::new(window, cx),
+    });
     subs.push(cx.subscribe_in(&view, window, |this, _, ev: &LoginEvent, window, cx| match ev {
         LoginEvent::Connected(session) => {
             let ix = cx.try_global::<Sessions>().and_then(|s| s.list.iter().position(|e| e == session));

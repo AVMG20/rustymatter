@@ -86,6 +86,9 @@ enum Step {
     Token,
     /// Waiting for the browser to come back with `mmauth://callback`.
     Sso(&'static str),
+    /// Signing in on the server's web login page (webview window, or the browser + pasted token
+    /// where there is no webview).
+    Web,
 }
 
 pub struct LoginView {
@@ -97,6 +100,8 @@ pub struct LoginView {
     token_input: Entity<InputState>,
     /// Normalized URL and config of the probed server.
     server: Option<(String, ClientConfig)>,
+    /// The open web login window.
+    web_window: Option<AnyWindowHandle>,
     busy: bool,
     error: Option<SharedString>,
     _subs: Vec<Subscription>,
@@ -237,6 +242,7 @@ impl LoginView {
             mfa_input,
             token_input,
             server: None,
+            web_window: None,
             busy: false,
             error: None,
             _subs: subs,
@@ -361,14 +367,87 @@ impl LoginView {
         cx.notify();
     }
 
+    /// Signs in on a page of the server's web login (`start_url`): in a webview window, or in the
+    /// browser with a pasted token where there is no webview.
+    fn start_web(&mut self, start_url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.url().map(str::to_owned) else { return };
+        self.close_web_window(cx);
+        self.error = None;
+        self.step = Step::Web;
+        if !crate::web_login::SUPPORTED {
+            cx.open_url(&start_url);
+            self.token_input.update(cx, |i, cx| i.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let (done, closed) = (cx.entity().downgrade(), cx.entity().downgrade());
+            let host = url.split("://").nth(1).unwrap_or(&url).to_owned();
+            let opening = crate::web_login::open(
+                &url,
+                &start_url,
+                &format!("Sign in to {host}"),
+                move |token, cx| {
+                    done.update(cx, |this, cx| {
+                        this.web_window = None;
+                        this.finish_with_token(token, cx);
+                    })
+                    .ok();
+                },
+                move |cx| {
+                    closed
+                        .update(cx, |this, cx| {
+                            this.web_window = None;
+                            if this.step == Step::Web && !this.busy {
+                                this.step = Step::Methods;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                },
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                let result = opening.await;
+                this.update(cx, |this, cx| {
+                    match result {
+                        Ok(handle) if this.step == Step::Web => this.web_window = Some(handle),
+                        // Left the step while the window was opening.
+                        Ok(handle) => {
+                            handle.update(cx, |_, window, _| window.remove_window()).ok();
+                        }
+                        Err(e) => {
+                            this.step = Step::Methods;
+                            this.error = Some(format!("Couldn't open the login window: {e:#}").into());
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        let _ = url;
+        cx.notify();
+    }
+
+    fn close_web_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.web_window.take() {
+            handle.update(cx, |_, window, _| window.remove_window()).ok();
+        }
+    }
+
     fn connected(&mut self, session: Entity<Session>, cx: &mut Context<Self>) {
         if cx.try_global::<PendingSso>().is_some() {
             cx.remove_global::<PendingSso>();
         }
+        self.close_web_window(cx);
         cx.emit(LoginEvent::Connected(session));
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_web_window(cx);
         self.step = if self.step == Step::Methods { Step::Server } else { Step::Methods };
         self.error = None;
         if self.step == Step::Server {
@@ -450,19 +529,31 @@ impl Render for LoginView {
                     );
                 }
                 let sso = Sso::enabled(&config);
-                if !sso.is_empty() {
-                    if password_login {
-                        form = form.child(h_flex().gap_2().items_center().child(div().h(px(1.)).flex_1().bg(color(palette::BORDER))).child(muted("or")).child(div().h(px(1.)).flex_1().bg(color(palette::BORDER))));
-                    }
-                    for provider in sso {
-                        form = form.child(
-                            Button::new(SharedString::from(format!("login-sso-{}", provider.label())))
-                                .label(format!("Continue with {}", provider.label()))
-                                .w_full()
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| this.start_sso(provider, cx))),
-                        );
-                    }
+                if password_login {
+                    form = form.child(h_flex().gap_2().items_center().child(div().h(px(1.)).flex_1().bg(color(palette::BORDER))).child(muted("or")).child(div().h(px(1.)).flex_1().bg(color(palette::BORDER))));
+                }
+                // The server's own login page in a login window: covers every sign-in method the
+                // web app offers (SSO, plugins such as mattermost-oidc, …).
+                if let Some(url) = self.url() {
+                    let start = format!("{url}/login");
+                    let host = url.split("://").nth(1).unwrap_or(url).trim_end_matches('/').to_owned();
+                    form = form.child(
+                        Button::new("login-web")
+                            .label(format!("Log in with {host}"))
+                            .primary()
+                            .w_full()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| this.start_web(start.clone(), window, cx))),
+                    );
+                }
+                for provider in sso {
+                    form = form.child(
+                        Button::new(SharedString::from(format!("login-sso-{}", provider.label())))
+                            .label(format!("Continue with {}", provider.label()))
+                            .w_full()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| this.start_sso(provider, cx))),
+                    );
                 }
                 form = form.child(
                     h_flex()
@@ -476,8 +567,26 @@ impl Render for LoginView {
                         }))),
                 );
             }
-            Step::Token | Step::Sso(_) => {
-                if let Step::Sso(provider) = &self.step {
+            Step::Web if crate::web_login::SUPPORTED => {
+                form = form
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(icon(Ic::Globe).size_4().text_color(color(palette::MUTED)))
+                            .child(div().text_color(color(palette::TEXT)).child(if busy { "Signing in…" } else { "Finish signing in in the login window." })),
+                    )
+                    .child(h_flex().child(link_button("login-web-back", "Back").small().disabled(busy).on_click(cx.listener(|this, _, window, cx| {
+                        this.close_web_window(cx);
+                        this.step = Step::Methods;
+                        this.error = None;
+                        this.back_to_methods(window, cx);
+                    }))));
+            }
+            Step::Token | Step::Sso(_) | Step::Web => {
+                if self.step == Step::Web {
+                    form = form.child(muted("Sign in on the page that opened in your browser. Then copy the value of its MMAUTHTOKEN cookie (developer tools ▸ Storage or Application ▸ Cookies) and paste it here."));
+                } else if let Step::Sso(provider) = &self.step {
                     form = form.child(
                         h_flex()
                             .gap_2()
@@ -544,7 +653,10 @@ impl Render for LoginView {
                             h_flex().justify_center().child(
                                 link_button("login-cancel", "Cancel")
                                     .small()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LoginEvent::Cancelled))),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_web_window(cx);
+                                        cx.emit(LoginEvent::Cancelled)
+                                    })),
                             ),
                         )
                     }),

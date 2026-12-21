@@ -29,6 +29,7 @@ mod taskbar;
 mod theme;
 mod threads_view;
 mod ui;
+mod web_login;
 
 use gpui::*;
 use gpui_component::{Root, TitleBar};

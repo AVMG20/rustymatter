@@ -354,9 +354,16 @@ impl Session {
             }
         }
         self.flush_now(cx);
-        self.state.connection = Connection::Offline;
+        // Signed out (not offline): the server can be signed in to again.
+        self.state.connection = Connection::AuthExpired;
         self.rt.auth_expired = true;
         cx.emit(SessionEvent::Connection);
+    }
+
+    /// The user's "Sign out": [`logout`](Self::logout), then back to the sign-in screen.
+    pub fn sign_out(&mut self, cx: &mut Cx) {
+        self.logout(cx);
+        cx.emit(SessionEvent::AuthExpired);
     }
 
     pub fn client(&self) -> mm_api::Client {

@@ -676,7 +676,7 @@ impl SettingsView {
                                 format!("Sign out of {host}?"),
                                 if cfg!(target_os = "macos") { "You'll stop receiving messages and notifications from this server until you sign in again. Drafts and cached messages stay on this Mac." } else { "You'll stop receiving messages and notifications from this server until you sign in again. Drafts and cached messages stay on this computer." },
                                 "Sign out",
-                                move |cx| s1.update(cx, |s, cx| s.logout(cx)),
+                                move |cx| s1.update(cx, |s, cx| s.sign_out(cx)),
                                 window,
                                 cx,
                             );
