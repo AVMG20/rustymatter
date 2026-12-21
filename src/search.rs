@@ -407,10 +407,8 @@ impl SearchPanel {
     /// Recomputes the matches among loaded messages and the merged list.
     fn refresh_local(&mut self, cx: &mut Context<Self>) {
         let text = self.query.read(cx).value().trim().to_string();
-        // Filters (from:, on:, …) are the server's job; plain words are matched here too.
-        let phrase = find_phrase(&text);
-        self.local_ids = match &phrase {
-            Some(p) => self.local_matches(p, cx),
+        self.local_ids = match LocalQuery::parse(&text) {
+            Some(q) => self.local_matches(&q, cx),
             None => Vec::new(),
         };
         self.compose(cx);
@@ -437,8 +435,8 @@ impl SearchPanel {
     }
 
     /// Loaded messages in this panel's scope whose shown text (decrypted for E2EE) contains
-    /// `phrase` (lowercase), like find on a page.
-    fn local_matches(&self, phrase: &str, cx: &App) -> Vec<Id> {
+    /// the query's text (like find on a page) and pass its filters.
+    fn local_matches(&self, q: &LocalQuery, cx: &App) -> Vec<Id> {
         let state = &self.session.read(cx).state;
         state
             .posts
@@ -453,7 +451,7 @@ impl SearchPanel {
                 }
                 SearchScope::All => true,
             })
-            .filter(|(_, e)| !(e.post.is_encrypted() && e.revealed.is_none()) && text_matches(e.text(), phrase))
+            .filter(|(_, e)| !(e.post.is_encrypted() && e.revealed.is_none()) && q.matches(e, state))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -558,8 +556,8 @@ impl SearchPanel {
 
     fn render_posts(&self, ids: &[Id], cx: &mut Context<Self>) -> Div {
         let typed = self.query.read(cx).value().to_string();
-        let highlight = match find_phrase(&typed) {
-            Some(p) if self.source == SearchSource::Messages => vec![p],
+        let highlight = match LocalQuery::parse(&typed) {
+            Some(q) if self.source == SearchSource::Messages => vec![q.phrase].into_iter().filter(|p| !p.is_empty()).collect(),
             _ => query_words(&self.last_query),
         };
         let opts = CompactOptions { show_channel: false, highlight, max_chars: 400, jumbo: Some(SEARCH_JUMBO_EMOJI) };
@@ -936,15 +934,88 @@ impl Render for SearchPanel {
     }
 }
 
-/// The text to find in messages for a typed query: the whole query, lowercase, with runs of
-/// spaces collapsed. `None` when it uses filters (`from:`, `on:`, …), which only the server
-/// understands.
-fn find_phrase(query: &str) -> Option<String> {
-    let words: Vec<&str> = query.split_whitespace().collect();
-    if words.is_empty() || words.iter().any(|w| w.contains(':')) {
-        return None;
+/// A typed query as matched against the messages loaded in the app: the text to find (the
+/// words, lowercase, as one phrase, like find on a page) and the same filters the server takes.
+#[derive(Debug, Default, PartialEq)]
+struct LocalQuery {
+    phrase: String,
+    /// `from:` usernames (lowercase, without @).
+    from: Vec<String>,
+    /// `in:` channel names, or `@username` for a DM.
+    within: Vec<String>,
+    /// `on:` / `before:` / `after:` dates as `YYYY-MM-DD`.
+    on: Option<String>,
+    before: Option<String>,
+    after: Option<String>,
+    /// `-word`: leave out messages with it.
+    exclude: Vec<String>,
+}
+
+impl LocalQuery {
+    /// `None` when there is nothing to look for.
+    fn parse(query: &str) -> Option<LocalQuery> {
+        let mut q = LocalQuery::default();
+        let mut words = Vec::new();
+        for w in query.split_whitespace() {
+            let lower = w.to_lowercase();
+            if let Some(v) = lower.strip_prefix("from:") {
+                q.from.push(v.trim_start_matches('@').to_string());
+            } else if let Some(v) = lower.strip_prefix("in:") {
+                q.within.push(v.trim_start_matches('~').to_string());
+            } else if let Some(v) = lower.strip_prefix("on:") {
+                q.on = Some(v.to_string());
+            } else if let Some(v) = lower.strip_prefix("before:") {
+                q.before = Some(v.to_string());
+            } else if let Some(v) = lower.strip_prefix("after:") {
+                q.after = Some(v.to_string());
+            } else if let Some(v) = lower.strip_prefix('-').filter(|v| !v.is_empty()) {
+                q.exclude.push(v.trim_matches('"').to_string());
+            } else {
+                words.push(lower);
+            }
+        }
+        q.phrase = words.join(" ").trim_matches('"').to_string();
+        let filtered = !(q.from.is_empty() && q.within.is_empty() && q.on.is_none() && q.before.is_none() && q.after.is_none());
+        // Filters alone list everything that passes them (e.g. all of someone's messages).
+        (!q.phrase.is_empty() || filtered).then_some(q)
     }
-    Some(words.join(" ").trim_matches('"').to_lowercase())
+
+    fn matches(&self, e: &crate::session::PostEntry, state: &crate::session::ServerState) -> bool {
+        let text = e.text();
+        if !self.phrase.is_empty() && !text_matches(text, &self.phrase) {
+            return false;
+        }
+        if self.exclude.iter().any(|x| text_matches(text, x)) {
+            return false;
+        }
+        if !self.from.is_empty() {
+            let author = state.users.get(&e.post.user_id).map(|u| u.username.to_lowercase()).unwrap_or_default();
+            if !self.from.iter().any(|f| *f == author) {
+                return false;
+            }
+        }
+        if !self.within.is_empty() {
+            let ch = &e.post.channel_id;
+            let channel = state.channels.get(ch);
+            let peer = state.dm_peer(ch).map(|u| format!("@{}", u.username.to_lowercase()));
+            let hit = self.within.iter().any(|w| {
+                channel.is_some_and(|c| c.name.to_lowercase() == *w || c.display_name.to_lowercase() == *w) || peer.as_deref() == Some(w.as_str())
+            });
+            if !hit {
+                return false;
+            }
+        }
+        if self.on.is_some() || self.before.is_some() || self.after.is_some() {
+            let day = time::iso_date(e.post.create_at);
+            if self.on.as_ref().is_some_and(|d| day != *d)
+                || self.before.as_ref().is_some_and(|d| day >= *d)
+                || self.after.as_ref().is_some_and(|d| day <= *d)
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// `text` contains `phrase` (lowercase), ignoring case and how the spaces run.
@@ -954,17 +1025,32 @@ fn text_matches(text: &str, phrase: &str) -> bool {
 
 #[cfg(test)]
 mod local_search_tests {
-    use super::{find_phrase, text_matches};
+    use super::{LocalQuery, text_matches};
+
+    fn phrase(q: &str) -> String {
+        LocalQuery::parse(q).unwrap().phrase
+    }
 
     #[test]
     fn finds_the_phrase_like_find_on_a_page() {
-        let p = find_phrase("group  Chats").unwrap();
+        let p = phrase("group  Chats");
         assert!(text_matches("we should really have group chats for this", &p));
         assert!(text_matches("group\nchats", &p));
         assert!(!text_matches("chats in a group", &p));
         // A single letter or part of a word is found too.
-        assert!(text_matches("deployment", &find_phrase("ploy").unwrap()));
-        assert!(find_phrase("from:bruno hello").is_none());
-        assert!(find_phrase("   ").is_none());
+        assert!(text_matches("deployment", &phrase("ploy")));
+        assert!(LocalQuery::parse("   ").is_none());
+    }
+
+    #[test]
+    fn filters_are_parsed_next_to_the_text() {
+        let q = LocalQuery::parse("from:@Bruno in:~dev hello there -skip on:2026-12-21").unwrap();
+        assert_eq!(q.phrase, "hello there");
+        assert_eq!(q.from, vec!["bruno"]);
+        assert_eq!(q.within, vec!["dev"]);
+        assert_eq!(q.exclude, vec!["skip"]);
+        assert_eq!(q.on.as_deref(), Some("2026-12-21"));
+        // A filter alone lists everything that passes it.
+        assert_eq!(LocalQuery::parse("from:bruno").unwrap().phrase, "");
     }
 }
