@@ -42,6 +42,7 @@ pub static INDEX: &[Entry] = &[
     entry!(Appearance, ACCOUNT, "Show names as", "Username, nickname or full name", ["display name", "username", "nickname", "full name", "teammate", "format"], "appearance.name_format"),
     entry!(Appearance, ACCOUNT, "24-hour clock", "14:02 instead of 2:02 PM", ["time", "format", "am pm", "12-hour", "military", "clock", "timestamp"], "appearance.clock24"),
     entry!(Appearance, ACCOUNT, "Compact messages", "Denser rows without avatars", ["density", "layout", "theme", "dense", "cozy", "avatars", "display mode"], "appearance.compact"),
+    entry!(Appearance, THIS_DEVICE, "Theme", "Light, dark or the same as the system", ["light", "dark", "mode", "dark mode", "light mode", "system", "appearance", "colours", "colors", "night"], "appearance.theme"),
     entry!(Appearance, THIS_DEVICE, "Message text size", "Font size of the messages", ["font", "text", "zoom", "bigger", "smaller", "scale", "theme", "layout"], "appearance.font_size"),
     entry!(Appearance, THIS_DEVICE, "Link previews", "A preview card under messages with links", ["url", "embed", "unfurl", "opengraph", "website"], "appearance.link_previews"),
     entry!(Appearance, THIS_DEVICE, "Inline images", "Show images in the conversation", ["pictures", "photos", "attachments", "media", "thumbnails"], "appearance.inline_images"),

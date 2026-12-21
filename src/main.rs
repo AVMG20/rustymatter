@@ -75,6 +75,8 @@ fn main() {
             ..TitleBar::window_options()
         };
         cx.open_window(options, |window, cx| {
+            // Theme "System": follow the OS switching between light and dark.
+            window.observe_window_appearance(|_, cx| theme::apply(settings::settings(cx).theme, cx)).detach();
             let view = cx.new(|cx| app::Shell::new(window, cx));
             // Clicking a notification banner opens that post in this window.
             let (shell, handle) = (view.downgrade(), window.window_handle());

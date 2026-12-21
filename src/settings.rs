@@ -8,6 +8,7 @@
 //! Other modules read options with [`settings`]`(cx)` and re-render on change with
 //! `cx.observe_global::<AppSettings>(..)`.
 
+use crate::theme::ThemeChoice;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -49,6 +50,8 @@ pub struct AppSettings {
     pub bounce_on_mention: bool,
     /// ⌘↵ sends, ↵ inserts a newline.
     pub send_with_cmd_enter: bool,
+    /// Light, dark or following the system.
+    pub theme: ThemeChoice,
     pub font_size: u8,
     pub link_previews: bool,
     pub inline_images: bool,
@@ -72,6 +75,7 @@ impl Default for AppSettings {
             badge_dot: true,
             bounce_on_mention: false,
             send_with_cmd_enter: false,
+            theme: ThemeChoice::System,
             font_size: 14,
             link_previews: true,
             inline_images: true,
@@ -130,6 +134,12 @@ impl AppSettings {
             badge_dot: b("notify.badge_dot", d.badge_dot),
             bounce_on_mention: b("notify.bounce", d.bounce_on_mention),
             send_with_cmd_enter: b("messages.cmd_enter", d.send_with_cmd_enter),
+            theme: match get("display.theme").as_deref() {
+                Some("light") => ThemeChoice::Light,
+                Some("dark") => ThemeChoice::Dark,
+                Some("system") => ThemeChoice::System,
+                _ => d.theme,
+            },
             font_size: get("display.font_size").and_then(|v| v.parse().ok()).filter(|s| (12..=16).contains(s)).unwrap_or(d.font_size),
             link_previews: b("display.link_previews", d.link_previews),
             inline_images: b("display.inline_images", d.inline_images),
@@ -159,6 +169,12 @@ impl AppSettings {
             ("notify.badge_dot", flag(self.badge_dot).into()),
             ("notify.bounce", flag(self.bounce_on_mention).into()),
             ("messages.cmd_enter", flag(self.send_with_cmd_enter).into()),
+            ("display.theme", match self.theme {
+                ThemeChoice::System => "system",
+                ThemeChoice::Light => "light",
+                ThemeChoice::Dark => "dark",
+            }
+            .into()),
             ("display.font_size", self.font_size.to_string()),
             ("display.link_previews", flag(self.link_previews).into()),
             ("display.inline_images", flag(self.inline_images).into()),
@@ -182,7 +198,11 @@ pub fn init(cx: &mut App) {
         Some(db) => AppSettings::load(|k| db.setting(k)),
         None => AppSettings::default(),
     };
+    let theme = loaded.theme;
     cx.set_global(loaded);
+    crate::theme::apply(theme, cx);
+    // Follow the setting; with System, `main.rs` also re-applies when the OS appearance changes.
+    cx.observe_global::<AppSettings>(|cx| crate::theme::apply(settings(cx).theme, cx)).detach();
 }
 
 /// The current app settings (defaults before [`init`]).
@@ -751,6 +771,17 @@ impl SettingsView {
                 ));
         }
         page.child(section_title(if cfg!(target_os = "macos") { "This Mac" } else { "This computer" }))
+            .child(self.row(
+                "appearance.theme",
+                "Theme",
+                None,
+                segmented(
+                    "theme",
+                    &[(ThemeChoice::System, "System"), (ThemeChoice::Light, "Light"), (ThemeChoice::Dark, "Dark")],
+                    s.theme,
+                    |v, cx| update(cx, |s| s.theme = v),
+                ),
+            ))
             .child(self.row(
                 "appearance.font_size",
                 "Message text size",
