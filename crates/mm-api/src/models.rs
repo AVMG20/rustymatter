@@ -343,6 +343,8 @@ pub struct PostList {
     pub posts: HashMap<Id, Post>,
     pub next_post_id: Id,
     pub prev_post_id: Id,
+    /// Servers with a message history limit: posts up to this time exist but are not sent.
+    pub first_inaccessible_post_time: i64,
     pub has_next: bool,
     /// Only set by search endpoints: post id → matched terms.
     #[serde(deserialize_with = "nd", skip_serializing_if = "HashMap::is_empty")]

@@ -242,6 +242,8 @@ impl Shell {
         match list.get(active).cloned() {
             Some(_) => {
                 self.overlay = None;
+                // It shows the session that is gone (maybe another account's messages).
+                self.panel = None;
                 self.select_session(active, None, true, window, cx);
             }
             None => {
@@ -395,19 +397,10 @@ impl Shell {
         let mut subs = vec![cx.subscribe_in(&header, window, Self::on_header)];
         let (view, focus) = crate::app_views::conversation(self, &session, channel_id, &mut subs, window, cx);
         self.main = Main::Channel { id: channel_id.to_string(), header, view, focus, _subs: subs };
-        // The right panel stays open until it is closed: one about the previous conversation
-        // (info, members, pinned, files, find) now shows the same for this one; threads and the
-        // global lists stay as they are.
-        match self.panel.as_ref().map(|p| p.kind) {
-            Some(PanelKind::Members | PanelKind::Profile) => {
-                self.panel = None;
-                self.open_panel(PanelKind::Members, window, cx);
-            }
-            Some(kind @ (PanelKind::Pinned | PanelKind::Files | PanelKind::SearchChannel)) => {
-                self.panel = None;
-                self.open_panel(kind, window, cx);
-            }
-            _ => {}
+        // Only the info panel (members, or the person in a DM) stays open across conversations
+        // until it is closed; search, threads, files and the like close.
+        if self.panel.take().is_some_and(|p| matches!(p.kind, PanelKind::Members | PanelKind::Profile)) {
+            self.open_panel(PanelKind::Members, window, cx);
         }
         self.last_channel_set(self.session_ix, self.team.clone(), channel_id, cx);
         self.push_history(Nav::Channel(self.session_ix, self.team.clone(), channel_id.to_string()));
@@ -621,7 +614,12 @@ impl Shell {
         if self.panel_overlays && self.panel.as_ref().is_some_and(|p| p.kind != PanelKind::Thread) {
             self.panel = None;
         }
+        // A list of results stays, to go on to the next one.
+        let results = self.panel.take_if(|p| matches!(p.kind, PanelKind::SearchAll | PanelKind::Mentions | PanelKind::Saved));
         self.open_channel(channel_id, window, cx);
+        if results.is_some() {
+            self.panel = results;
+        }
         if let Main::Channel { view, .. } = &self.main {
             crate::app_views::scroll_to_post(view, post_id, cx);
         }

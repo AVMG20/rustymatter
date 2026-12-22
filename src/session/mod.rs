@@ -7,6 +7,11 @@ mod engine;
 mod logger;
 mod media;
 mod wake;
+mod writer;
+#[cfg(test)]
+mod archive_tests;
+
+pub use actions::ArchiveLookup;
 #[cfg(debug_assertions)]
 mod selftest;
 
@@ -198,9 +203,21 @@ impl Session {
                     state.server.config = saved.config;
                 }
             }
-            if let Some(snap) = db.snapshot(&server.id) {
-                snap.restore_into(&mut state);
-                had_snapshot = true;
+            // Signed in as someone else than the cache is of: nothing of that account is shown,
+            // searched or written to.
+            let snap = db.snapshot(&server.id);
+            let foreign = snap.as_ref().is_some_and(|s| !s.me.is_empty() && !state.me.is_empty() && s.me != state.me);
+            match snap {
+                Some(snap) if foreign => {
+                    if let Err(e) = db.switch_account(&server.id, &snap.me, &state.me) {
+                        log::warn!("couldn't set the previous account's data aside: {e}");
+                    }
+                }
+                Some(snap) => {
+                    snap.restore_into(&mut state);
+                    had_snapshot = true;
+                }
+                None => {}
             }
             state.drafts = db.drafts(&server.id).unwrap_or_default();
             state.local_nicknames = db.local_nicknames(&server.id);
@@ -237,7 +254,7 @@ impl Session {
                 state,
                 client,
                 cipher: None,
-                rt: engine::Runtime::new(env.db.clone(), cache_dir, env.dev, false),
+                rt: engine::Runtime::new(env.db.clone(), Some(env.writer.clone()), cache_dir, env.dev, false),
             };
             s.rt.crt = cached_crt;
             s.start(cx);
@@ -257,7 +274,7 @@ impl Session {
             state,
             client,
             cipher: None,
-            rt: engine::Runtime::new(None, std::env::temp_dir().join("rustymatter-offline"), true, true),
+            rt: engine::Runtime::new(None, None, std::env::temp_dir().join("rustymatter-offline"), true, true),
         })
     }
 
@@ -382,6 +399,8 @@ impl Session {
         for id in ids {
             self.queue_reveal(id, cx);
         }
+        // Ones restored with their stored decryption.
+        self.learn_file_keys(self.state.posts.keys(), cx).detach();
     }
 
     /// Re-run the cipher for one post (e.g. after keys were accepted).
@@ -442,6 +461,8 @@ impl Global for Sessions {}
 /// App-wide storage locations shared by all sessions.
 pub(crate) struct Env {
     pub db: Option<Arc<Db>>,
+    /// Ordered background writes to `db` (see `writer.rs`).
+    pub writer: writer::Writer,
     pub cache_root: PathBuf,
     /// Dev override (`RUSTYMATTER_DEV_SERVER`): no Keychain, separate DB and cache.
     pub dev: bool,
@@ -468,6 +489,10 @@ impl Sessions {
         let existing = cx
             .try_global::<Sessions>()
             .and_then(|s| s.list.iter().position(|e| e.read(cx).state.server.id == server.id));
+        // Signed in again (maybe as someone else): the old session writes nothing more.
+        if let Some(old) = existing.map(|i| cx.global::<Sessions>().list[i].clone()).filter(|old| *old != session) {
+            old.update(cx, |s, _| s.stop_writes());
+        }
         let s = cx.default_global::<Sessions>();
         if let Some(i) = existing {
             s.list[i] = session;
@@ -502,16 +527,18 @@ impl Sessions {
         if s.active >= s.list.len() {
             s.active = s.list.len().saturating_sub(1);
         }
+        // Nothing of this server may be written after its data is deleted: drop what is queued,
+        // and delete behind any write already on the writer.
+        session.update(cx, |s, _| s.stop_writes());
         let server_id = server_id.to_string();
         let dir = env.cache_root.join(cache::safe_name(&server_id));
         let db = env.db.clone();
-        cx.background_spawn(async move {
+        env.writer.submit(Box::new(move || {
             if let Some(db) = db {
                 let _ = db.delete_server(&server_id);
             }
             let _ = std::fs::remove_dir_all(dir);
-        })
-        .detach();
+        }));
         crate::notify::refresh_badge(cx);
     }
 
@@ -545,7 +572,7 @@ fn open_env(dev: bool) -> Env {
             None
         }
     };
-    Env { db, cache_root: cache::cache_root(dev), dev }
+    Env { db, writer: writer::Writer::new(), cache_root: cache::cache_root(dev), dev }
 }
 
 /// Parses the cached posts of `channels` off the main thread, then puts them into timelines
@@ -561,13 +588,15 @@ fn restore_cached_timelines(session: &Entity<Session>, db: Arc<Db>, server_id: S
         weak.update(cx, |s, cx| {
             let mut restored = 0;
             for (ch, posts) in loaded {
-                if s.state.timelines.contains_key(&ch) {
-                    continue;
+                if s.state.timelines.contains_key(&ch) || !s.state.channels.contains_key(&ch) {
+                    continue; // loaded, or left according to a sync that was faster
                 }
                 // Encrypted posts without a stored decryption go through the cipher (if it is
                 // already installed; otherwise `set_cipher` picks them up).
                 let sealed: Vec<Id> = posts.iter().filter(|(p, r)| p.is_encrypted() && r.is_none()).map(|(p, _)| p.id.clone()).collect();
+                let readable: Vec<Id> = posts.iter().filter(|(_, r)| r.is_some()).map(|(p, _)| p.id.clone()).collect();
                 engine::restore_timeline(&mut s.state, &ch, posts);
+                s.learn_file_keys(&readable, cx).detach();
                 if s.cipher.is_some() {
                     for id in sealed {
                         s.reveal_again(&id, cx);
@@ -583,17 +612,36 @@ fn restore_cached_timelines(session: &Entity<Session>, db: Arc<Db>, server_id: S
     .detach();
 }
 
-/// Turning "Keep decrypted history" off (or starting with it off) deletes what is already stored:
-/// decrypted texts in the database and decrypted attachments in every server's cache.
-fn watch_keep_history(db: Option<Arc<Db>>, cache_root: PathBuf, cx: &mut App) {
-    let mut keep = true;
+/// "Keep decrypted history": whether decrypted text may be written to disk. Changed on the main
+/// thread before a purge is queued and read by each write when it runs (on the writer, behind
+/// the purge), so nothing decrypted lands after the purge.
+static KEEP_HISTORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn keep_history() -> bool {
+    KEEP_HISTORY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Turning "Keep decrypted history" off deletes what is already stored: decrypted texts in the
+/// database (cached posts and the search archive) and decrypted attachments in every server's
+/// cache. Turning it back on stores the loaded decrypted messages again.
+fn watch_keep_history(env: Arc<Env>, cx: &mut App) {
+    let mut keep = crate::settings::settings(cx).keep_decrypted_history;
+    KEEP_HISTORY.store(keep, std::sync::atomic::Ordering::SeqCst);
     cx.observe_global::<crate::settings::AppSettings>(move |cx| {
         let now = crate::settings::settings(cx).keep_decrypted_history;
-        if keep && !now {
-            let (db, root) = (db.clone(), cache_root.clone());
-            cx.background_spawn(async move { purge_decrypted_history(db.as_deref(), &root) }).detach();
+        if now == keep {
+            return;
         }
         keep = now;
+        KEEP_HISTORY.store(now, std::sync::atomic::Ordering::SeqCst);
+        let sessions = cx.try_global::<Sessions>().map(|s| s.list.clone()).unwrap_or_default();
+        for s in sessions {
+            s.update(cx, |s, cx| s.history_setting_changed(now, cx));
+        }
+        if !now {
+            let (db, root) = (env.db.clone(), env.cache_root.clone());
+            env.writer.submit(Box::new(move || purge_decrypted_history(db.as_deref(), &root)));
+        }
     })
     .detach();
 }
@@ -626,7 +674,7 @@ pub fn init(cx: &mut App) {
     let env = Sessions::env(cx);
     crate::notify::init(cx);
     wake::install(cx);
-    watch_keep_history(env.db.clone(), env.cache_root.clone(), cx);
+    watch_keep_history(env.clone(), cx);
     let root = env.cache_root.clone();
     cx.background_spawn(async move {
         // Caches of older builds were world-readable; plaintext temp copies of a previous run go.

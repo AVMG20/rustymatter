@@ -42,6 +42,9 @@ ureq = { version = "3", features = ["json"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "gif", "webp"] }
 dirs = "6"
 
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+
 # build.rs: icon and version info in Windows builds (the same crate GPUI uses for its manifest).
 [build-dependencies]
 embed-resource = "3"

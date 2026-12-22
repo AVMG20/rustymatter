@@ -10,7 +10,7 @@ pub mod sidebar;
 pub mod state;
 pub mod sync;
 
-pub use db::{Db, Snapshot};
+pub use db::{ArchiveQuery, Db, Snapshot};
 pub use mm_api::SecretToken;
 pub use mm_api::models::{self, Id};
 pub use reduce::{PAGE_SIZE, Page, SyncData};

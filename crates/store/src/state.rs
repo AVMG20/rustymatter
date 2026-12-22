@@ -368,6 +368,31 @@ pub enum PostsChange {
     Removed(Id),
 }
 
+/// A stretch of a channel (or of one thread) as the server has it now, for
+/// [`Change::Reconcile`]: everything from `from` to `to` (`create_at`, inclusive) is in `keep`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchiveWindow {
+    pub channel_id: Id,
+    /// Only this thread's replies (a loaded thread); otherwise the channel's posts.
+    pub root_id: Option<Id>,
+    /// Only root posts are in the stretch (collapsed reply threads: channel pages have no replies).
+    pub roots_only: bool,
+    pub from: i64,
+    pub to: i64,
+    pub keep: Vec<Id>,
+}
+
+impl ArchiveWindow {
+    /// `post` lies in the stretch but the server doesn't have it (any more).
+    pub fn drops(&self, post: &Post) -> bool {
+        let in_scope = match &self.root_id {
+            Some(root) => post.root_id == *root,
+            None => post.channel_id == self.channel_id && !(self.roots_only && !post.root_id.is_empty()),
+        };
+        in_scope && (self.from..=self.to).contains(&post.create_at) && !self.keep.contains(&post.id)
+    }
+}
+
 /// What a reducer changed; `Session` maps these to `SessionEvent`s and follow-up fetches.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
@@ -394,6 +419,15 @@ pub enum Change {
     FetchThreadTotals(Id),
     /// Decrypt this post through the `PostCipher`.
     Reveal(Id),
+    /// An encrypted post may have become a plain one: drop its archived old text.
+    Outdated(Id),
+    /// These posts were deleted: drop them (and a deleted root's replies) from the search archive.
+    Forget(Vec<Id>),
+    /// I left this channel (or it is gone): drop its posts from the search archive.
+    ForgetChannel(Id),
+    /// A complete stretch of posts came from the server: archived posts in it that the server no
+    /// longer has (deleted while the app wasn't listening) are dropped from the search archive.
+    Reconcile(ArchiveWindow),
     /// A live post was read on arrival (channel on screen): tell the server the channel was viewed.
     Viewed(Id),
 }
@@ -500,6 +534,16 @@ pub struct ServerState {
     pub categories: HashMap<Id, Vec<SidebarCategory>>,
     pub prefs: Prefs,
     pub posts: HashMap<Id, PostEntry>,
+    /// Posts known only from this device (the search archive or the startup cache), not yet seen
+    /// from the server in this session: they may have been deleted meanwhile.
+    pub unconfirmed: HashSet<Id>,
+    /// Posts deleted in this session: an answer sent before the deletion (or a search in the
+    /// archive before it is written) must not bring them back.
+    pub deleted: HashSet<Id>,
+    /// Posts being deleted by me: taken off the screen, not confirmed by the server yet.
+    pub deleting: HashSet<Id>,
+    /// Channels joined since the running sync started, which its list may not have yet.
+    pub joined: HashSet<Id>,
     pub timelines: HashMap<Id, Timeline>,
     pub threads: HashMap<Id, ThreadState>,
     pub followed_threads: HashMap<Id, ThreadList>,

@@ -14,7 +14,9 @@ pub enum Page {
     /// Newer posts (`after=`): appended; `has_newer` stays true while full pages arrive.
     Newer,
     /// A window around a post / the unread position: replaces the timeline.
-    Around { has_newer: bool },
+    /// `target_at`: `create_at` of the post it was loaded around, when `before=` / `after=` pages
+    /// were joined there (other posts of that same millisecond are in neither).
+    Around { has_newer: bool, target_at: Option<i64> },
     /// `since=` catch-up: merged in place.
     Since,
 }
@@ -138,21 +140,36 @@ impl ServerState {
 
     /// Replaces all my channels and memberships (initial sync / catch-up).
     pub fn set_channels(&mut self, channels: Vec<Channel>, members: Vec<ChannelMember>) -> Vec<Change> {
-        let member_ids: HashSet<Id> = members.iter().map(|m| m.channel_id.clone()).collect();
+        let mut member_ids: HashSet<Id> = members.iter().map(|m| m.channel_id.clone()).collect();
+        // Joined after the list was made: not lost.
+        let joined: Vec<(Channel, ChannelMember)> = std::mem::take(&mut self.joined)
+            .into_iter()
+            .filter(|id| !member_ids.contains(id))
+            .filter_map(|id| Some((self.channels.get(&id)?.clone(), self.members.get(&id)?.clone())))
+            .collect();
+        member_ids.extend(joined.iter().map(|(c, _)| c.id.clone()));
+        let (joined_channels, joined_members): (Vec<_>, Vec<_>) = joined.into_iter().unzip();
+        // Memberships that ended while the app wasn't listening: nothing of those channels stays
+        // loaded or cached. Their archive goes once the server confirms it (`sweep_archive`).
+        let lost: Vec<Id> = self.members.keys().filter(|id| !member_ids.contains(*id)).cloned().collect();
         // Keep non-member channels that views opened (permalinks, browse) but drop stale memberships.
         self.channels.retain(|id, _| !member_ids.contains(id) && !self.members.contains_key(id));
         self.members.clear();
         self.dm_by_user.clear();
-        for ch in channels {
+        for ch in channels.into_iter().chain(joined_channels) {
             self.index_channel(&ch);
             self.channels.insert(ch.id.clone(), ch);
         }
-        for m in members {
+        for m in members.into_iter().chain(joined_members) {
             if m.user_id == self.me || m.user_id.is_empty() {
                 self.members.insert(m.channel_id.clone(), m);
             }
         }
         let mut out = vec![Change::Sidebar];
+        for id in lost {
+            self.unload_channel(&id);
+            out.push(Change::Posts { channel_id: id, change: PostsChange::Reset });
+        }
         let missing = self.missing_users(self.dm_peer_ids().iter());
         if !missing.is_empty() {
             out.push(Change::FetchUsers(missing));
@@ -188,6 +205,9 @@ impl ServerState {
         if !self.channels.contains_key(&m.channel_id) {
             out.push(Change::FetchChannel(m.channel_id.clone()));
         }
+        if !self.members.contains_key(&m.channel_id) {
+            self.joined.insert(m.channel_id.clone());
+        }
         if self.members.get(&m.channel_id) != Some(&m) {
             self.members.insert(m.channel_id.clone(), m);
             out.push(Change::Sidebar);
@@ -195,8 +215,32 @@ impl ServerState {
         out
     }
 
+    /// Posts found in the search archive: added (decrypted, unconfirmed) where they are not loaded,
+    /// so they can be shown in results. Posts of channels I'm no longer a member of are left out. Returns their ids
+    /// (newest first, as given) and the follow-ups (unknown authors).
+    pub fn adopt_archived(&mut self, posts: Vec<(Post, Revealed)>) -> (Vec<Id>, Vec<Change>) {
+        let mut ids = Vec::new();
+        let mut authors = Vec::new();
+        for (post, revealed) in posts {
+            // Only channels I'm a member of now (not ones I left and merely browse).
+            if !self.members.contains_key(&post.channel_id) || self.was_deleted(&post) {
+                continue;
+            }
+            ids.push(post.id.clone());
+            authors.push(post.user_id.clone());
+            if !self.posts.contains_key(&post.id) {
+                self.unconfirmed.insert(post.id.clone());
+                self.posts.insert(post.id.clone(), PostEntry { revealed: Some(revealed), ..PostEntry::sent(post) });
+            }
+        }
+        let missing = self.missing_users(authors.iter());
+        let changes = if missing.is_empty() { Vec::new() } else { vec![Change::FetchUsers(missing)] };
+        (ids, changes)
+    }
+
     /// I left / was removed from a channel.
     pub fn remove_channel(&mut self, channel_id: &str) -> Vec<Change> {
+        self.joined.remove(channel_id);
         self.members.remove(channel_id);
         if let Some(ch) = self.channels.remove(channel_id) {
             if let Some(peer) = self.dm_peer_id_of(&ch) {
@@ -208,12 +252,26 @@ impl ServerState {
                 c.channel_ids.retain(|id| id != channel_id);
             }
         }
-        if let Some(tl) = self.timelines.remove(channel_id) {
-            for id in tl.order {
-                self.posts.remove(&id);
+        self.unload_channel(channel_id);
+        vec![
+            Change::Sidebar,
+            Change::Posts { channel_id: channel_id.to_string(), change: PostsChange::Reset },
+            Change::ForgetChannel(channel_id.to_string()),
+        ]
+    }
+
+    /// Drops a channel's timeline, threads and every loaded post of it (also ones found by search).
+    fn unload_channel(&mut self, channel_id: &str) {
+        self.timelines.remove(channel_id);
+        self.threads.retain(|_, t| t.channel_id != channel_id);
+        let unconfirmed = &mut self.unconfirmed;
+        self.posts.retain(|id, e| {
+            let keep = e.post.channel_id != channel_id;
+            if !keep {
+                unconfirmed.remove(id);
             }
-        }
-        vec![Change::Sidebar, Change::Posts { channel_id: channel_id.to_string(), change: PostsChange::Reset }]
+            keep
+        });
     }
 
     pub fn set_categories(&mut self, team_id: &str, cats: SidebarCategories) -> Vec<Change> {
@@ -350,29 +408,46 @@ impl ServerState {
 
     // ---------------------------------------------------------------- posts
 
+    /// `post` (or the thread it is in) was deleted in this session; what carries it is older.
+    fn was_deleted(&self, post: &Post) -> bool {
+        post.delete_at == 0 && (self.deleted.contains(&post.id) || self.deleted.contains(&post.root_id))
+    }
+
     /// Inserts/updates posts in the post map (keeps local send state and reveal results).
     /// Returns ids whose content changed, plus `Reveal` requests for E2EE posts.
     fn store_posts<'a>(&mut self, posts: impl IntoIterator<Item = &'a Post>, out: &mut Vec<Change>) -> Vec<Id> {
         let mut changed = Vec::new();
         let mut authors = Vec::new();
         for p in posts {
-            if p.id.is_empty() {
+            if p.id.is_empty() || self.was_deleted(p) {
                 continue;
             }
             authors.push(p.user_id.clone());
+            self.unconfirmed.remove(&p.id);
             for u in &p.participants {
                 authors.push(u.id.clone());
             }
             match self.posts.get_mut(&p.id) {
                 Some(e) if e.post == *p => {}
                 Some(e) => {
+                    // Most answers leave out who takes part in the thread and whether I follow it.
+                    let mut merged = p.clone();
+                    if p.is_following.is_none() && p.participants.is_empty() && p.reply_count > 0 {
+                        merged.is_following = e.post.is_following;
+                        merged.participants = e.post.participants.clone();
+                        merged.last_reply_at = p.last_reply_at.max(e.post.last_reply_at);
+                        if merged == e.post {
+                            continue;
+                        }
+                    }
+                    let p = &merged;
                     let message_changed = e.post.message != p.message || e.post.props != p.props;
                     if p.update_at >= e.post.update_at || e.post.update_at == 0 {
                         e.post = p.clone();
                         e.state = SendState::Sent;
-                        if message_changed && p.is_encrypted() {
+                        if message_changed {
                             e.revealed = None;
-                            out.push(Change::Reveal(p.id.clone()));
+                            out.push(if p.is_encrypted() { Change::Reveal(p.id.clone()) } else { Change::Outdated(p.id.clone()) });
                         }
                         changed.push(p.id.clone());
                     }
@@ -381,6 +456,8 @@ impl ServerState {
                     self.posts.insert(p.id.clone(), PostEntry::sent(p.clone()));
                     if p.is_encrypted() {
                         out.push(Change::Reveal(p.id.clone()));
+                    } else if p.edit_at > 0 {
+                        out.push(Change::Outdated(p.id.clone()));
                     }
                     changed.push(p.id.clone());
                 }
@@ -419,10 +496,22 @@ impl ServerState {
     /// Applies a page of channel posts to its timeline.
     pub fn apply_page(&mut self, channel_id: &str, list: &PostList, page: Page, per_page: u32) -> Vec<Change> {
         let mut out = Vec::new();
-        let posts: Vec<&Post> = list.order.iter().filter_map(|id| list.posts.get(id)).filter(|p| p.channel_id == channel_id).collect();
+        let posts: Vec<&Post> = list.order.iter().filter_map(|id| list.posts.get(id)).filter(|p| p.channel_id == channel_id && !self.was_deleted(p)).collect();
         let changed = self.store_posts(posts.iter().copied(), &mut out);
         // Collapsed reply threads: channel timelines hold root posts only.
         let crt = self.crt_enabled();
+        // The search archive: deleted posts go; a full page also drops archived posts in its
+        // stretch that the server no longer has (deleted while the app was closed).
+        let deleted: Vec<Id> = posts.iter().filter(|p| p.delete_at > 0).map(|p| p.id.clone()).collect();
+        if !deleted.is_empty() {
+            out.extend(self.unload_replies(&deleted));
+            self.deleted.extend(deleted.iter().cloned());
+            out.push(Change::Forget(deleted));
+        }
+        for window in self.page_windows(channel_id, &posts, page, list, per_page, crt) {
+            out.extend(self.drop_gone(&window));
+            out.push(Change::Reconcile(window));
+        }
         let mut ids: Vec<Id> =
             posts.iter().filter(|p| p.delete_at == 0 && !(crt && !p.root_id.is_empty())).map(|p| p.id.clone()).collect();
         ids.sort_by_key(|id| sort_key(self, id));
@@ -443,7 +532,7 @@ impl ServerState {
                 let tl = self.timelines.get_mut(channel_id).unwrap();
                 tl.order = ids;
                 tl.has_older = full;
-                tl.has_newer = matches!(page, Page::Around { has_newer: true });
+                tl.has_newer = matches!(page, Page::Around { has_newer: true, .. });
                 if !tl.has_newer {
                     tl.order.extend(pending.into_iter().filter(|p| !list.posts.values().any(|x| x.pending_post_id == *p)));
                 }
@@ -474,6 +563,9 @@ impl ServerState {
             }
             Page::Since => {
                 let deleted: HashSet<Id> = posts.iter().filter(|p| p.delete_at > 0).map(|p| p.id.clone()).collect();
+                // Older posts than the loaded ones come too when they changed (a reply, a reaction):
+                // among them they would hide the gap in between.
+                ids.retain(|id| !self.before_loaded(channel_id, id));
                 let tl = self.timelines.get_mut(channel_id).unwrap();
                 let before = tl.order.clone();
                 tl.order.retain(|id| !deleted.contains(id));
@@ -508,12 +600,140 @@ impl ServerState {
         out
     }
 
+    /// The stretches of a channel a page covers completely, for reconciling the search archive.
+    /// Edges with (possibly) more posts beyond them are exclusive: posts of the same millisecond
+    /// may be on the other side. An edge with nothing beyond it is open. `since` pages aren't
+    /// complete.
+    fn page_windows(&self, channel_id: &str, posts: &[&Post], page: Page, list: &PostList, per_page: u32, crt: bool) -> Vec<ArchiveWindow> {
+        let full = list.order.len() >= per_page as usize;
+        let older = full || !list.prev_post_id.is_empty();
+        let newer = full || !list.next_post_id.is_empty();
+        // An empty page has no edges: it only counts where nothing lies beyond it.
+        let after_min = posts.iter().map(|p| p.create_at + 1).min();
+        let before_max = posts.iter().map(|p| p.create_at - 1).max();
+        let (from, to) = match page {
+            Page::Since => return Vec::new(),
+            // Newest page: nothing newer.
+            Page::Latest => (if older { after_min } else { Some(i64::MIN) }, Some(i64::MAX)),
+            Page::Older => (if older { after_min } else { Some(i64::MIN) }, before_max),
+            Page::Newer => (after_min, if newer { before_max } else { Some(i64::MAX) }),
+            // Whether older posts exist isn't known here.
+            Page::Around { has_newer, .. } => (after_min, if has_newer { before_max } else { Some(i64::MAX) }),
+        };
+        let (Some(mut from), Some(to)) = (from, to) else { return Vec::new() };
+        if list.first_inaccessible_post_time > 0 {
+            // Older posts are only withheld (history limit), not deleted.
+            from = from.max(list.first_inaccessible_post_time + 1);
+        }
+        let stretches = match page {
+            Page::Around { target_at: Some(at), .. } => vec![(from, to.min(at - 1)), (from.max(at + 1), to)],
+            _ => vec![(from, to)],
+        };
+        // Collapsed-thread pages have no replies; a page without replies can't vouch for any.
+        let roots_only = crt || !posts.iter().any(|p| !p.root_id.is_empty());
+        let keep = self.archive_keep(posts.iter().copied(), |p| p.channel_id == channel_id);
+        stretches
+            .into_iter()
+            .filter(|(from, to)| from <= to)
+            .map(|(from, to)| ArchiveWindow { channel_id: channel_id.to_string(), root_id: None, roots_only, from, to, keep: keep.clone() })
+            .collect()
+    }
+
+    /// Unloads posts only known from this device that a reconciled stretch shows to be deleted,
+    /// so they aren't found or shown any more either.
+    fn drop_gone(&mut self, window: &ArchiveWindow) -> Vec<Change> {
+        let gone: Vec<Id> = self
+            .unconfirmed
+            .iter()
+            .filter(|id| self.posts.get(*id).is_some_and(|e| e.state == SendState::Sent && window.drops(&e.post)))
+            .cloned()
+            .collect();
+        self.unload_deleted(&gone)
+    }
+
+    /// Unloads posts the server no longer has, with the replies of deleted roots.
+    pub fn unload_deleted(&mut self, gone: &[Id]) -> Vec<Change> {
+        let mut out = self.unload_replies(gone);
+        for id in gone {
+            self.unconfirmed.remove(id);
+            out.extend(self.drop_post(id));
+        }
+        out
+    }
+
+    fn unload_replies(&mut self, roots: &[Id]) -> Vec<Change> {
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let replies: Vec<Id> = self.posts.values().filter(|e| roots.contains(&e.post.root_id)).map(|e| e.post.id.clone()).collect();
+        let mut out = Vec::new();
+        for id in replies {
+            self.unconfirmed.remove(&id);
+            out.extend(self.drop_post(&id));
+        }
+        out
+    }
+
+    /// Brings a post back whose deletion failed, with the replies (`with`) unloaded for it.
+    pub fn undelete(&mut self, post: Post, mut with: Vec<Post>) -> Vec<Change> {
+        self.deleted.remove(&post.id);
+        // What is left of it in an open thread.
+        if self.posts.get(&post.id).is_some_and(|e| e.post.delete_at > 0) {
+            self.posts.remove(&post.id);
+        }
+        let (id, count) = (post.id.clone(), post.reply_count);
+        with.sort_by_key(|p| p.create_at);
+        let mut out = Vec::new();
+        for reply in with {
+            out.extend(self.receive_post(reply));
+        }
+        out.extend(self.receive_post(post));
+        if let Some(ts) = self.threads.get_mut(&id) {
+            ts.reply_count = count;
+            out.push(Change::Thread { root_id: id, change: PostsChange::Reset });
+        }
+        out
+    }
+
+    /// The connection was down and events were missed: loaded posts may have been deleted
+    /// meanwhile, so they no longer vouch for archived ones until the server sends them again.
+    pub fn unconfirm_posts(&mut self) {
+        self.unconfirmed = self.posts.values().filter(|e| e.state == SendState::Sent).map(|e| e.post.id.clone()).collect();
+    }
+
+    /// What the server has for a reconcile: the posts it sent (not deleted), plus posts known from
+    /// it this session (live arrivals after the request) that `in_scope` selects.
+    fn archive_keep<'a>(&self, sent: impl Iterator<Item = &'a Post>, in_scope: impl Fn(&Post) -> bool) -> Vec<Id> {
+        let mut keep: Vec<Id> = sent.filter(|p| p.delete_at == 0).map(|p| p.id.clone()).collect();
+        keep.extend(
+            self.posts
+                .values()
+                .filter(|e| e.post.delete_at == 0 && !self.unconfirmed.contains(&e.post.id) && in_scope(&e.post))
+                .map(|e| e.post.id.clone()),
+        );
+        keep.sort();
+        keep.dedup();
+        keep
+    }
+
     /// Thread (`/posts/{id}/thread`) loaded.
     pub fn apply_thread(&mut self, root_id: &str, list: &PostList) -> Vec<Change> {
         let mut out = Vec::new();
         self.store_posts(list.posts.values(), &mut out);
         let mut replies: Vec<Id> =
-            list.posts.values().filter(|p| p.root_id == root_id && p.delete_at == 0).map(|p| p.id.clone()).collect();
+            list.posts.values().filter(|p| p.root_id == root_id && p.delete_at == 0 && !self.was_deleted(p)).map(|p| p.id.clone()).collect();
+        // The search archive: replies of this thread it holds that the server no longer has (the
+        // thread comes complete; replies posted since are kept).
+        let channel_id = list.posts.get(root_id).map(|p| p.channel_id.clone()).unwrap_or_default();
+        let keep = self.archive_keep(list.posts.values().filter(|p| p.root_id == root_id), |p| p.root_id == root_id);
+        let from = if list.first_inaccessible_post_time > 0 { list.first_inaccessible_post_time + 1 } else { i64::MIN };
+        let window = ArchiveWindow { channel_id, root_id: Some(root_id.to_string()), roots_only: false, from, to: i64::MAX, keep };
+        out.extend(self.drop_gone(&window));
+        out.push(Change::Reconcile(window));
+        let deleted: Vec<Id> = list.posts.values().filter(|p| p.delete_at > 0).map(|p| p.id.clone()).collect();
+        if !deleted.is_empty() {
+            out.push(Change::Forget(deleted));
+        }
         replies.sort_by_key(|id| sort_key(self, id));
         let root = self.posts.get(root_id).map(|e| e.post.clone());
         let pending: Vec<Id> = self
@@ -596,6 +816,13 @@ impl ServerState {
         out
     }
 
+    /// The post is older than the loaded part of its channel, which older posts are missing from.
+    fn before_loaded(&self, channel_id: &str, post_id: &str) -> bool {
+        let Some(tl) = self.timelines.get(channel_id).filter(|t| t.has_older) else { return false };
+        let first = tl.order.iter().find(|id| self.posts.get(*id).is_some_and(|e| e.state == SendState::Sent));
+        first.is_some_and(|first| sort_key(self, &post_id.to_string()) < sort_key(self, first))
+    }
+
     fn insert_sorted(order: &mut Vec<Id>, id: Id, at: i64, posts: &HashMap<Id, PostEntry>) -> usize {
         let pos = order
             .iter()
@@ -609,7 +836,7 @@ impl ServerState {
     /// Adds a post to its channel timeline (if loaded up to the live end) and thread (if loaded).
     fn place_post(&mut self, post_id: &str, out: &mut Vec<Change>) {
         let Some(p) = self.posts.get(post_id).map(|e| e.post.clone()) else { return };
-        let in_channel = p.root_id.is_empty() || !self.crt_enabled();
+        let in_channel = (p.root_id.is_empty() || !self.crt_enabled()) && !self.before_loaded(&p.channel_id, post_id);
         if let Some(tl) = self.timelines.get_mut(&p.channel_id).filter(|_| in_channel) {
             if tl.loaded && !tl.has_newer && !tl.order.iter().any(|x| x == post_id) {
                 let pos = Self::insert_sorted(&mut tl.order, p.id.clone(), p.create_at, &self.posts);
@@ -739,6 +966,10 @@ impl ServerState {
     pub fn receive_post(&mut self, post: Post) -> Vec<Change> {
         let mut out = Vec::new();
         let pending = post.pending_post_id.clone();
+        if self.was_deleted(&post) {
+            // Deleted before the answer to its sending came.
+            return self.drop_post(&pending);
+        }
         if !pending.is_empty() && pending != post.id && self.posts.contains_key(&pending) {
             // Re-key the pending entry.
             let old = self.posts.remove(&pending);
@@ -902,10 +1133,11 @@ impl ServerState {
     /// `post_edited` (also used for REST edit answers).
     pub fn apply_edited(&mut self, post: Post) -> Vec<Change> {
         if !self.posts.contains_key(&post.id) {
-            // Not loaded: nothing to update.
+            // Not loaded: nothing on screen to update, but an encrypted one is decrypted again so
+            // the search archive gets the new text.
             let mut out = Vec::new();
             self.store_posts(std::iter::once(&post), &mut out);
-            return out.into_iter().filter(|c| !matches!(c, Change::Reveal(_))).collect();
+            return out;
         }
         let mut out = Vec::new();
         let changed = self.store_posts(std::iter::once(&post), &mut out);
@@ -919,7 +1151,8 @@ impl ServerState {
     /// replies out of the channel timeline.
     pub fn apply_deleted(&mut self, post: &Post) -> Vec<Change> {
         let id = post.id.clone();
-        let mut out = Vec::new();
+        self.deleted.insert(id.clone());
+        let mut out = vec![Change::Forget(vec![id.clone()])];
         let is_root = post.root_id.is_empty();
         if is_root {
             let replies: Vec<Id> = self.posts.values().filter(|e| e.post.root_id == id).map(|e| e.post.id.clone()).collect();
@@ -1081,7 +1314,10 @@ impl ServerState {
                 self.apply_posted(post, &mentions, viewing)
             }
             WsEvent::PostEdited { post } => self.apply_edited(post),
-            WsEvent::PostDeleted { post } => self.apply_deleted(&post),
+            WsEvent::PostDeleted { post } => {
+                self.deleting.remove(&post.id);
+                self.apply_deleted(&post)
+            }
             WsEvent::PostUnread {
                 channel_id,
                 team_id,
@@ -1263,11 +1499,12 @@ impl ServerState {
                 if user_id == self.me {
                     self.teams.retain(|t| t.id != team_id);
                     let gone: Vec<Id> = self.channels.values().filter(|c| c.team_id == team_id).map(|c| c.id.clone()).collect();
+                    let mut out = vec![Change::Sidebar];
                     for c in gone {
-                        self.remove_channel(&c);
+                        out.extend(self.remove_channel(&c));
                     }
                     self.categories.remove(&team_id);
-                    vec![Change::Sidebar]
+                    out
                 } else {
                     Vec::new()
                 }
@@ -1346,7 +1583,8 @@ impl ServerState {
     /// Trims a timeline that is not on screen to its newest `keep` posts.
     pub fn trim_timeline(&mut self, channel_id: &str, keep: usize) -> bool {
         let Some(tl) = self.timelines.get_mut(channel_id) else { return false };
-        if tl.order.len() <= keep || tl.has_newer {
+        // Not while older posts are on their way: they would be put before the trimmed part.
+        if tl.order.len() <= keep || tl.has_newer || tl.loading_older {
             return false;
         }
         let cut = tl.order.len() - keep;

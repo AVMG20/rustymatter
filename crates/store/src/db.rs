@@ -95,6 +95,20 @@ impl Snapshot {
 /// `kv` key of the local nicknames JSON object.
 const LOCAL_NICKNAMES_KEY: &str = "local_nicknames";
 
+/// A lookup in the search archive. `phrase` / `exclude` are compared with
+/// [`crate::search::find_text`]'s form of the text; `from` (inclusive) / `to` (exclusive) bound
+/// `create_at`; `channels` / `users` narrow it when given (empty = nothing).
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveQuery<'a> {
+    pub phrase: &'a str,
+    pub exclude: &'a [String],
+    pub channels: Option<&'a [Id]>,
+    pub users: Option<&'a [Id]>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub limit: usize,
+}
+
 /// Posts kept per channel in the cache.
 pub const POSTS_PER_CHANNEL: usize = 60;
 
@@ -139,6 +153,7 @@ impl Db {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA secure_delete=ON;
              CREATE TABLE IF NOT EXISTS servers(id TEXT PRIMARY KEY, url TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
                  user_id TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0, last_team_id TEXT);
              CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -152,10 +167,64 @@ impl Db {
                  create_at INTEGER NOT NULL, json TEXT NOT NULL, revealed_json TEXT,
                  PRIMARY KEY(server_id, id));
              CREATE INDEX IF NOT EXISTS posts_by_channel ON posts(server_id, channel_id, create_at);
+             DROP TABLE IF EXISTS search_posts;
+             CREATE TABLE IF NOT EXISTS search_archive(server_id TEXT NOT NULL, owner TEXT NOT NULL, id TEXT NOT NULL,
+                 channel_id TEXT NOT NULL, root_id TEXT NOT NULL, user_id TEXT NOT NULL, create_at INTEGER NOT NULL,
+                 text TEXT NOT NULL, json TEXT NOT NULL, revealed_json TEXT NOT NULL, PRIMARY KEY(server_id, owner, id));
+             CREATE INDEX IF NOT EXISTS search_archive_by_channel ON search_archive(server_id, owner, channel_id, create_at);
+             CREATE INDEX IF NOT EXISTS search_archive_by_time ON search_archive(server_id, channel_id, create_at);
+             CREATE INDEX IF NOT EXISTS search_archive_by_root ON search_archive(server_id, root_id);
+             CREATE INDEX IF NOT EXISTS search_archive_by_id ON search_archive(server_id, id);
              CREATE TABLE IF NOT EXISTS e2ee(server_id TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL,
                  PRIMARY KEY(server_id, key));",
         )?;
-        Ok(Db { conn: Mutex::new(conn) })
+        let db = Db { conn: Mutex::new(conn) };
+        db.migrate_search_archive();
+        Ok(db)
+    }
+
+    /// Before the search archive existed, decrypted texts were only kept with the cached newest
+    /// posts: copy those into it once, for the account the server entry belongs to (skipped when
+    /// that isn't known).
+    fn migrate_search_archive(&self) {
+        const KEY: &str = "search_archive.migrated";
+        if self.setting(KEY).is_some() {
+            return;
+        }
+        let keep = self.setting("e2ee.keep_history").map(|v| v != "0" && v != "false").unwrap_or(true);
+        let rows: Vec<(String, String, Post, Revealed)> = if !keep {
+            Vec::new()
+        } else {
+            let conn = self.conn();
+            let Ok(mut st) = conn.prepare(
+                "SELECT p.server_id, s.user_id, p.json, p.revealed_json FROM posts p JOIN servers s ON s.id = p.server_id
+                 WHERE p.revealed_json IS NOT NULL AND s.user_id != ''",
+            ) else {
+                return;
+            };
+            let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))
+            else {
+                return;
+            };
+            rows.flatten()
+                .filter_map(|(server, owner, json, rev): (String, String, String, String)| {
+                    Some((server, owner, serde_json::from_str::<Post>(&json).ok()?, serde_json::from_str::<Revealed>(&rev).ok()?))
+                })
+                .collect()
+        };
+        let mut by_account: HashMap<(String, String), Vec<(Post, Revealed)>> = HashMap::new();
+        for (server, owner, post, revealed) in rows {
+            if post.is_encrypted() {
+                by_account.entry((server, owner)).or_default().push((post, revealed));
+            }
+        }
+        for ((server, owner), list) in by_account {
+            if let Err(e) = self.archive_upsert(&server, &owner, &list) {
+                log::warn!("search archive migration: {e}");
+                return;
+            }
+        }
+        let _ = self.set_setting(KEY, Some("1"));
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -192,11 +261,33 @@ impl Db {
 
     /// Removes the server and everything cached for it.
     pub fn delete_server(&self, server_id: &str) -> Result<()> {
-        let conn = self.conn();
-        for table in ["servers", "kv", "drafts", "snapshot", "posts", "e2ee"] {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in ["servers", "kv", "drafts", "snapshot", "posts", "search_archive", "e2ee"] {
             let col = if table == "servers" { "id" } else { "server_id" };
-            conn.execute(&format!("DELETE FROM {table} WHERE {col} = ?1"), params![server_id])?;
+            tx.execute(&format!("DELETE FROM {table} WHERE {col} = ?1"), params![server_id])?;
         }
+        // Drafts set aside for other accounts.
+        tx.execute("DELETE FROM drafts WHERE substr(server_id, 1, length(?1) + 1) = ?1 || '#'", params![server_id])?;
+        tx.commit()?;
+        Self::truncate_wal(&conn);
+        Ok(())
+    }
+
+    /// Another account signed in to this server: the cached state and posts (with their
+    /// decrypted texts) of the previous one go, and its drafts are set aside until it returns.
+    pub fn switch_account(&self, server_id: &str, from: &str, to: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in ["snapshot", "posts"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE server_id = ?1"), params![server_id])?;
+        }
+        tx.execute("UPDATE OR REPLACE drafts SET server_id = ?1 || '#' || ?2 WHERE server_id = ?1", params![server_id, from])?;
+        tx.execute("UPDATE OR REPLACE drafts SET server_id = ?1 WHERE server_id = ?1 || '#' || ?2", params![server_id, to])?;
+        // Whose data this is from now on, also if the app stops before the first sync.
+        let snap = serde_json::to_string(&Snapshot { me: to.to_string(), ..Default::default() })?;
+        tx.execute("INSERT INTO snapshot(server_id, kind, id, json, updated_at) VALUES(?1, 'state', '', ?2, ?3)", params![server_id, snap, now_ms()])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -367,9 +458,210 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Forgets every stored decrypted text ("Keep decrypted history" turned off).
+    /// Forgets every stored decrypted text ("Keep decrypted history" turned off), including the
+    /// search archive.
     pub fn clear_revealed(&self) -> Result<usize> {
-        Ok(self.conn().execute("UPDATE posts SET revealed_json = NULL WHERE revealed_json IS NOT NULL", [])?)
+        let conn = self.conn();
+        let n = conn.execute("UPDATE posts SET revealed_json = NULL WHERE revealed_json IS NOT NULL", [])?;
+        let m = conn.execute("DELETE FROM search_archive", [])?;
+        // Pages freed before `secure_delete` was on may still hold old texts: rewrite the file.
+        if n + m > 0 {
+            if let Err(e) = conn.execute_batch("VACUUM") {
+                log::warn!("couldn't compact the database: {e}");
+            }
+        }
+        Self::truncate_wal(&conn);
+        Ok(n + m)
+    }
+
+    /// Empties the write-ahead log, which still holds what was just deleted.
+    fn truncate_wal(conn: &Connection) {
+        if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+            log::warn!("couldn't truncate the write-ahead log: {e}");
+        }
+    }
+
+    // ---- search archive ----------------------------------------------------------------------
+    //
+    // Decrypted messages kept for finding them later (the server can't search encrypted ones):
+    // every decrypted post, not only the cached newest page. Rows belong to one account
+    // (`owner`, the signed-in user's id) and are only ever read for it. They are replaced when a
+    // post is decrypted again (edits) and removed when it is deleted or its channel is left;
+    // removals apply to every account of the server (a deleted post is gone for everyone).
+
+    /// Stores (or replaces) decrypted posts of `owner`. Only `Revealed::Text`, undeleted posts
+    /// are kept.
+    pub fn archive_upsert(&self, server_id: &str, owner: &str, posts: &[(Post, Revealed)]) -> Result<()> {
+        if owner.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO search_archive(server_id, owner, id, channel_id, root_id, user_id, create_at, text, json, revealed_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(server_id, owner, id) DO UPDATE SET channel_id = ?4, root_id = ?5, user_id = ?6, create_at = ?7,
+                     text = ?8, json = ?9, revealed_json = ?10",
+            )?;
+            for (p, revealed) in posts {
+                let Revealed::Text { text, .. } = revealed else { continue };
+                if p.id.is_empty() || p.delete_at != 0 {
+                    continue;
+                }
+                st.execute(params![
+                    server_id,
+                    owner,
+                    p.id,
+                    p.channel_id,
+                    p.root_id,
+                    p.user_id,
+                    p.create_at,
+                    crate::search::find_text(text),
+                    serde_json::to_string(p)?,
+                    serde_json::to_string(revealed)?
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes deleted posts and, for a deleted thread root, its replies: also from the cached
+    /// pages, from where they would be archived again.
+    pub fn archive_delete(&self, server_id: &str, ids: &[Id]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut st = tx.prepare("DELETE FROM search_archive WHERE server_id = ?1 AND (id = ?2 OR root_id = ?2)")?;
+            let mut cached = tx.prepare("DELETE FROM posts WHERE server_id = ?1 AND (id = ?2 OR json_extract(json, '$.root_id') = ?2)")?;
+            for id in ids {
+                st.execute(params![server_id, id])?;
+                cached.execute(params![server_id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops archived versions of posts whose content is now something else (`props` as given) but
+    /// can't be read: an edit not encrypted for this device, or one no longer encrypted. Rows
+    /// of the same envelope stay (its key may only be missing for now).
+    pub fn archive_drop_outdated(&self, server_id: &str, posts: &[(Id, JsonMap)]) -> Result<()> {
+        if posts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for (id, props) in posts {
+            let stored: Vec<String> = tx
+                .prepare_cached("SELECT json FROM search_archive WHERE server_id = ?1 AND id = ?2")?
+                .query_map(params![server_id, id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let same = |json: &String| serde_json::from_str::<Post>(json).is_ok_and(|p| p.props.get(E2EE_PROP) == props.get(E2EE_PROP));
+            if stored.iter().any(|json| !same(json)) {
+                tx.execute("DELETE FROM search_archive WHERE server_id = ?1 AND id = ?2", params![server_id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops archived posts in a stretch the server sent completely (`window`) that aren't in it:
+    /// deleted while the app wasn't listening.
+    pub fn archive_reconcile(&self, server_id: &str, window: &ArchiveWindow) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let stale: Vec<String> = {
+            let (sql, scope) = match &window.root_id {
+                Some(root) => ("SELECT DISTINCT id, root_id FROM search_archive WHERE server_id = ?1 AND root_id = ?2 AND create_at BETWEEN ?3 AND ?4", root.as_str()),
+                None => (
+                    "SELECT DISTINCT id, root_id FROM search_archive WHERE server_id = ?1 AND channel_id = ?2 AND create_at BETWEEN ?3 AND ?4",
+                    window.channel_id.as_str(),
+                ),
+            };
+            let mut st = tx.prepare(sql)?;
+            let rows = st.query_map(params![server_id, scope, window.from, window.to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let keep: std::collections::HashSet<&str> = window.keep.iter().map(|s| s.as_str()).collect();
+            rows.flatten()
+                .filter(|(id, root)| !(window.roots_only && !root.is_empty()) && !keep.contains(id.as_str()))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        {
+            let mut del = tx.prepare("DELETE FROM search_archive WHERE server_id = ?1 AND (id = ?2 OR root_id = ?2)")?;
+            for id in &stale {
+                del.execute(params![server_id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(stale.len())
+    }
+
+    /// Forgets `owner`'s archived posts of a channel (left it, or it was deleted).
+    pub fn archive_delete_channel(&self, server_id: &str, owner: &str, channel_id: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM search_archive WHERE server_id = ?1 AND owner = ?2 AND channel_id = ?3",
+            params![server_id, owner, channel_id],
+        )?;
+        Ok(())
+    }
+
+    /// The channels `owner` has archived posts of.
+    pub fn archive_channels(&self, server_id: &str, owner: &str) -> Result<Vec<Id>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT DISTINCT channel_id FROM search_archive WHERE server_id = ?1 AND owner = ?2")?;
+        let rows = st.query_map(params![server_id, owner], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `owner`'s archived posts matching `q`, newest first.
+    pub fn archive_search(&self, server_id: &str, owner: &str, q: &ArchiveQuery) -> Result<Vec<(Post, Revealed)>> {
+        if owner.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from("SELECT json, revealed_json FROM search_archive WHERE server_id = ? AND owner = ?");
+        let mut args: Vec<rusqlite::types::Value> = vec![server_id.to_string().into(), owner.to_string().into()];
+        if !q.phrase.is_empty() {
+            sql.push_str(" AND instr(text, ?) > 0");
+            args.push(q.phrase.to_string().into());
+        }
+        for word in q.exclude.iter().filter(|w| !w.is_empty()) {
+            sql.push_str(" AND instr(text, ?) = 0");
+            args.push(word.clone().into());
+        }
+        for (col, list) in [("channel_id", q.channels), ("user_id", q.users)] {
+            if let Some(list) = list {
+                if list.is_empty() {
+                    return Ok(Vec::new());
+                }
+                sql.push_str(&format!(" AND {col} IN ({})", vec!["?"; list.len()].join(",")));
+                args.extend(list.iter().map(|v| v.clone().into()));
+            }
+        }
+        if let Some(from) = q.from {
+            sql.push_str(" AND create_at >= ?");
+            args.push(from.into());
+        }
+        if let Some(to) = q.to {
+            sql.push_str(" AND create_at < ?");
+            args.push(to.into());
+        }
+        sql.push_str(&format!(" ORDER BY create_at DESC LIMIT {}", q.limit));
+        let conn = self.conn();
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (json, rev) = row?;
+            if let (Ok(p), Ok(r)) = (serde_json::from_str(&json), serde_json::from_str(&rev)) {
+                out.push((p, r));
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_channel_posts(&self, server_id: &str, channel_id: &str) -> Result<()> {
@@ -457,5 +749,242 @@ mod tests {
         db.delete_server("s1").unwrap();
         assert!(db.servers().unwrap().is_empty());
         assert!(db.posts("s1", "c1").unwrap().is_empty());
+    }
+
+    fn enc(id: &str, channel: &str, user: &str, root: &str, at: i64) -> Post {
+        let mut props = JsonMap::new();
+        props.insert(E2EE_PROP.into(), serde_json::Value::String("envelope".into()));
+        Post { id: id.into(), channel_id: channel.into(), user_id: user.into(), root_id: root.into(), create_at: at, props, ..Default::default() }
+    }
+
+    fn text(t: &str) -> Revealed {
+        Revealed::Text { text: t.into(), files: Vec::new(), verified: Trust::Trusted }
+    }
+
+    fn search(db: &Db, server: &str, phrase: &str, channels: Option<&[Id]>, users: Option<&[Id]>, limit: usize) -> Result<Vec<(Post, Revealed)>> {
+        db.archive_search(server, "me", &ArchiveQuery { phrase, channels, users, limit, ..Default::default() })
+    }
+
+    fn ids(found: Vec<(Post, Revealed)>) -> Vec<String> {
+        found.into_iter().map(|(p, _)| p.id).collect()
+    }
+
+    #[test]
+    fn archive_finds_decrypted_text_like_find_on_a_page() {
+        let db = Db::open_in_memory().unwrap();
+        db.archive_upsert(
+            "s1",
+            "me",
+            &[
+                (enc("p1", "dm", "u2", "", 10), text("Oh I have  AMPER\nchannels")),
+                (enc("p2", "dm", "me", "", 20), text("heb je wel rust geinstalleerd")),
+                (enc("p3", "c1", "me", "", 30), text("rustig aan")),
+                // Not text: never stored.
+                (enc("p4", "dm", "u2", "", 40), Revealed::Failed(RevealError::Malformed)),
+            ],
+        )
+        .unwrap();
+        // Case, runs of whitespace and parts of words, newest first.
+        assert_eq!(ids(search(&db, "s1", "amper channels", None, None, 10).unwrap()), vec!["p1"]);
+        assert_eq!(ids(search(&db, "s1", "rust", None, None, 10).unwrap()), vec!["p3", "p2"]);
+        // Narrowed to channels / authors; an empty list finds nothing.
+        assert_eq!(ids(search(&db, "s1", "rust", Some(&["dm".into()]), None, 10).unwrap()), vec!["p2"]);
+        assert_eq!(ids(search(&db, "s1", "", None, Some(&["u2".into()]), 10).unwrap()), vec!["p1"]);
+        assert!(search(&db, "s1", "rust", Some(&[]), None, 10).unwrap().is_empty());
+        // Limit and per server.
+        assert_eq!(search(&db, "s1", "", None, None, 2).unwrap().len(), 2);
+        assert!(search(&db, "s2", "rust", None, None, 10).unwrap().is_empty());
+        // The stored post and decryption come back as they were.
+        let (p, r) = search(&db, "s1", "amper", None, None, 1).unwrap().remove(0);
+        assert_eq!(p.user_id, "u2");
+        assert_eq!(r, text("Oh I have  AMPER\nchannels"));
+    }
+
+    #[test]
+    fn archive_follows_edits_deletes_and_left_channels() {
+        let db = Db::open_in_memory().unwrap();
+        db.archive_upsert(
+            "s1",
+            "me",
+            &[
+                (enc("root", "dm", "u2", "", 10), text("thread about rust")),
+                (enc("reply", "dm", "me", "root", 20), text("reply about rust")),
+                (enc("other", "dm", "me", "", 30), text("more rust")),
+                (enc("chan", "c1", "me", "", 40), text("rust in a channel")),
+            ],
+        )
+        .unwrap();
+        // An edit replaces the text: the old words are no longer found.
+        db.archive_upsert("s1", "me", &[(enc("other", "dm", "me", "", 30), text("something else"))]).unwrap();
+        assert!(ids(search(&db, "s1", "more rust", None, None, 10).unwrap()).is_empty());
+        assert_eq!(ids(search(&db, "s1", "else", None, None, 10).unwrap()), vec!["other"]);
+        // A deleted post never comes back through an upsert of its tombstone.
+        let mut gone = enc("other", "dm", "me", "", 30);
+        gone.delete_at = 50;
+        db.archive_upsert("s1", "me", &[(gone, text("something else"))]).unwrap();
+        assert_eq!(ids(search(&db, "s1", "else", None, None, 10).unwrap()), vec!["other"]);
+        db.archive_delete("s1", &["other".into()]).unwrap();
+        assert!(search(&db, "s1", "else", None, None, 10).unwrap().is_empty());
+        // Deleting a thread root takes its replies too.
+        db.save_posts("s1", "dm", &[(enc("root", "dm", "u2", "", 10), None), (enc("reply", "dm", "me", "root", 20), None), (enc("x", "dm", "me", "", 30), None)], true).unwrap();
+        db.archive_delete("s1", &["root".into()]).unwrap();
+        assert_eq!(db.posts("s1", "dm").unwrap().into_iter().map(|(p, _)| p.id).collect::<Vec<_>>(), vec!["x"]);
+        assert_eq!(ids(search(&db, "s1", "rust", None, None, 10).unwrap()), vec!["chan"]);
+        // Leaving a channel forgets its posts.
+        db.archive_delete_channel("s1", "someone-else", "c1").unwrap();
+        assert_eq!(db.archive_channels("s1", "me").unwrap(), vec!["c1"]);
+        db.archive_delete_channel("s1", "me", "c1").unwrap();
+        assert!(search(&db, "s1", "", None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_is_cleared_with_decrypted_history_and_servers() {
+        let db = Db::open_in_memory().unwrap();
+        db.archive_upsert("s1", "me", &[(enc("a", "dm", "u2", "", 10), text("secret"))]).unwrap();
+        db.archive_upsert("s2", "me", &[(enc("b", "dm", "u2", "", 10), text("secret"))]).unwrap();
+        db.delete_server("s2").unwrap();
+        assert!(search(&db, "s2", "secret", None, None, 10).unwrap().is_empty());
+        assert_eq!(search(&db, "s1", "secret", None, None, 10).unwrap().len(), 1);
+        db.clear_revealed().unwrap();
+        assert!(search(&db, "s1", "secret", None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn decrypted_cached_posts_are_moved_into_the_archive_once() {
+        let dir = std::env::temp_dir().join(format!("rm-archive-{}-{}", std::process::id(), now_ms()));
+        let path = dir.join("db.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            db.upsert_server(&ServerInfo { id: "s1".into(), url: "http://x".into(), user_id: "me".into(), ..Default::default() }).unwrap();
+            db.save_posts("s1", "dm", &[(enc("old", "dm", "u2", "", 10), Some(text("from before the archive")))], true).unwrap();
+            // A plain post is never archived.
+            db.save_posts("s1", "c1", &[(Post { id: "plain".into(), channel_id: "c1".into(), ..Default::default() }, Some(text("plain words")))], true).unwrap();
+            // As a database from before the archive: not migrated yet.
+            db.set_setting("search_archive.migrated", None).unwrap();
+            db.conn().execute("DELETE FROM search_archive", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(ids(search(&db, "s1", "before the archive", None, None, 10).unwrap()), vec!["old"]);
+        assert!(search(&db, "s1", "plain", None, None, 10).unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn archive_drops_posts_the_server_no_longer_has() {
+        let db = Db::open_in_memory().unwrap();
+        db.archive_upsert(
+            "s1",
+            "me",
+            &[
+                (enc("a", "dm", "u2", "", 10), text("kept")),
+                (enc("b", "dm", "u2", "", 20), text("deleted while closed")),
+                (enc("b1", "dm", "me", "b", 25), text("reply to the deleted one")),
+                (enc("r", "dm", "me", "a", 30), text("a reply not in a collapsed page")),
+                (enc("c", "dm", "u2", "", 50), text("outside the page")),
+            ],
+        )
+        .unwrap();
+        // A collapsed-threads page from 10 to 30 with only `a`: `b` (and its reply) were deleted;
+        // the reply `r` isn't part of such a page and stays; `c` is outside the stretch.
+        let w = ArchiveWindow { channel_id: "dm".into(), root_id: None, roots_only: true, from: 10, to: 30, keep: vec!["a".into()] };
+        assert_eq!(db.archive_reconcile("s1", &w).unwrap(), 1);
+        let mut left = ids(search(&db, "s1", "", None, None, 10).unwrap());
+        left.sort();
+        assert_eq!(left, vec!["a", "c", "r"]);
+        // A loaded thread of `a` without `r`: the reply was deleted.
+        let w = ArchiveWindow { channel_id: "dm".into(), root_id: Some("a".into()), roots_only: false, from: 30, to: 30, keep: vec![] };
+        assert_eq!(db.archive_reconcile("s1", &w).unwrap(), 1);
+        let mut left = ids(search(&db, "s1", "", None, None, 10).unwrap());
+        left.sort();
+        assert_eq!(left, vec!["a", "c"]);
+    }
+
+    #[test]
+    fn archive_rows_belong_to_one_account() {
+        let db = Db::open_in_memory().unwrap();
+        db.archive_upsert("s1", "me", &[(enc("a", "dm", "u2", "", 10), text("mine"))]).unwrap();
+        db.archive_upsert("s1", "", &[(enc("b", "dm", "u2", "", 10), text("nobody's"))]).unwrap();
+        let other = db.archive_search("s1", "someone-else", &ArchiveQuery { limit: 10, ..Default::default() }).unwrap();
+        assert!(other.is_empty());
+        assert!(db.archive_search("s1", "", &ArchiveQuery { limit: 10, ..Default::default() }).unwrap().is_empty());
+        assert_eq!(ids(search(&db, "s1", "", None, None, 10).unwrap()), vec!["a"]);
+    }
+
+    #[test]
+    fn archive_filters_run_before_the_limit() {
+        let db = Db::open_in_memory().unwrap();
+        let mut rows = Vec::new();
+        for i in 0..50 {
+            rows.push((enc(&format!("new{i}"), "dm", "u2", "", 1000 + i), text("ok staging")));
+        }
+        rows.push((enc("old", "dm", "u2", "", 10), text("ok old one")));
+        rows.push((enc("other", "c1", "u2", "", 20), text("ok elsewhere")));
+        db.archive_upsert("s1", "me", &rows).unwrap();
+        let q = |from: Option<i64>, to: Option<i64>, exclude: &[String], channels: Option<&[Id]>| {
+            ids(db.archive_search("s1", "me", &ArchiveQuery { phrase: "ok", exclude, channels, from, to, limit: 5, ..Default::default() }).unwrap())
+        };
+        // Older than the newest matches, excluded words, another channel: all found despite the limit.
+        assert_eq!(q(None, Some(100), &[], None), vec!["other", "old"]);
+        assert_eq!(q(None, None, &["staging".into()], None), vec!["other", "old"]);
+        assert_eq!(q(None, None, &[], Some(&["c1".into()])), vec!["other"]);
+        assert_eq!(q(Some(15), Some(25), &[], None), vec!["other"]);
+    }
+
+    #[test]
+    fn unreadable_edits_drop_the_old_text() {
+        let db = Db::open_in_memory().unwrap();
+        db.archive_upsert("s1", "me", &[(enc("a", "dm", "u2", "", 10), text("old")), (enc("r", "dm", "u2", "a", 11), text("reply"))]).unwrap();
+        // The same envelope (its key is only missing now) keeps the row.
+        db.archive_drop_outdated("s1", &[("a".into(), enc("a", "dm", "u2", "", 10).props)]).unwrap();
+        assert_eq!(ids(search(&db, "s1", "", None, None, 10).unwrap()), vec!["r", "a"]);
+        // Another one, or none, drops it (but not its replies).
+        db.archive_drop_outdated("s1", &[("a".into(), JsonMap::new())]).unwrap();
+        assert_eq!(ids(search(&db, "s1", "", None, None, 10).unwrap()), vec!["r"]);
+    }
+
+    #[test]
+    fn forgotten_texts_leave_no_trace_in_the_files() {
+        let dir = std::env::temp_dir().join(format!("rm-trace-{}-{}", std::process::id(), now_ms()));
+        let path = dir.join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        let rows: Vec<_> = (0..400).map(|i| (enc(&format!("p{i}"), "dm", "u2", "", i), text(&format!("FINDABLE {i}")))).collect();
+        let traces = || -> usize {
+            ["db.sqlite", "db.sqlite-wal"]
+                .iter()
+                .map(|f| std::fs::read(dir.join(f)).unwrap_or_default().windows(8).filter(|w| w.eq_ignore_ascii_case(b"FINDABLE")).count())
+                .sum()
+        };
+        db.archive_upsert("s1", "me", &rows).unwrap();
+        assert!(traces() > 0);
+        db.clear_revealed().unwrap();
+        assert_eq!(traces(), 0);
+        db.archive_upsert("s1", "me", &rows).unwrap();
+        db.delete_server("s1").unwrap();
+        assert_eq!(traces(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switching_accounts_sets_drafts_aside_and_drops_the_cache() {
+        let db = Db::open_in_memory().unwrap();
+        let key = DraftKey { channel_id: "dm".into(), root_id: String::new() };
+        let draft = |t: &str| Draft { text: t.into(), ..Default::default() };
+        db.save_draft("s1", &key, Some(&draft("of a"))).unwrap();
+        db.save_posts("s1", "dm", &[(enc("p", "dm", "u2", "", 1), Some(text("only a can read")))], true).unwrap();
+        db.switch_account("s1", "a", "b").unwrap();
+        assert_eq!(db.snapshot("s1").unwrap().me, "b");
+        assert!(db.drafts("s1").unwrap().is_empty() && db.posts("s1", "dm").unwrap().is_empty());
+        db.save_draft("s1", &key, Some(&draft("of b"))).unwrap();
+        // Back to the first account, and on again.
+        db.switch_account("s1", "b", "a").unwrap();
+        assert_eq!(db.drafts("s1").unwrap()[&key].text, "of a");
+        db.switch_account("s1", "a", "b").unwrap();
+        assert_eq!(db.drafts("s1").unwrap()[&key].text, "of b");
+        // Removing the server removes them all, but not those of another one.
+        db.save_draft("s10", &key, Some(&draft("other server"))).unwrap();
+        db.delete_server("s1").unwrap();
+        assert_eq!(db.conn().query_row("SELECT count(*) FROM drafts", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 }

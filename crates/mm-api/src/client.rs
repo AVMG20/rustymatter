@@ -818,6 +818,34 @@ impl Client {
         self.post_json("/posts/ids", &ids)
     }
 
+    /// The posts of `ids` that exist, and the time up to which the server withholds posts
+    /// (history limit; 0 = none): a missing post is only known to be deleted if it is newer.
+    pub fn existing_posts(&self, ids: &[Id]) -> ApiResult<(Vec<Post>, i64)> {
+        if ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut resp = match self.exec("POST", "/posts/ids", Some(&to_value(&ids)?)) {
+            // Mattermost's own answer when none of them exist (not a proxy's, and not that of a
+            // server without this endpoint).
+            Err(e) if e.is_not_found() && !e.id().is_empty() && e.id() != "api.context.404.app_error" => return Ok((Vec::new(), 0)),
+            r => r?,
+        };
+        let withheld = resp
+            .headers()
+            .get("First-Inaccessible-Post-Time")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let posts = serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(format!("POST /posts/ids: {e}")))?;
+        Ok((posts, withheld))
+    }
+
     /// Creates a post. Only the relevant fields of `post` are sent.
     pub fn create_post(&self, post: &Post) -> ApiResult<Post> {
         let mut body = json!({

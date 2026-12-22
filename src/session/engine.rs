@@ -35,6 +35,8 @@ pub(super) struct Runtime {
     pub offline: bool,
     pub dev: bool,
     pub db: Option<Arc<Db>>,
+    /// Ordered writes (snapshot, search archive) go through this.
+    pub writer: Option<super::writer::Writer>,
     pub cache_dir: PathBuf,
     pub socket: Option<SocketHandle>,
     pub socket_task: Option<Task<()>>,
@@ -85,15 +87,32 @@ pub(super) struct Runtime {
     /// Collapsed-reply-threads mode the timelines were built with.
     pub crt: Option<bool>,
     pub ever_connected: bool,
+    /// Search archive (decrypted posts in the database): posts to store (as they were when
+    /// queued: they may be unloaded before the write), posts and channels to forget, written
+    /// together after a short pause.
+    pub archive_store: HashMap<Id, (Post, Revealed)>,
+    /// Posts whose current content can't be read, to drop archived older versions of.
+    pub archive_outdated: HashMap<Id, mm_api::models::JsonMap>,
+    pub archive_forget: Vec<Id>,
+    pub archive_forget_channels: Vec<Id>,
+    pub archive_reconcile: Vec<store::ArchiveWindow>,
+    pub archive_timer: Option<Task<()>>,
+    /// What was last written to the archive per post (text and edit), to skip unchanged ones.
+    pub archived: HashMap<Id, u64>,
+    /// A write to the archive failed: nothing counts as stored any more.
+    pub archive_failed: Arc<std::sync::atomic::AtomicBool>,
+    /// `note_for_archive` queued something: schedule a write after this batch of changes.
+    pub archive_pending: bool,
     pub _quit: Option<Subscription>,
 }
 
 impl Runtime {
-    pub fn new(db: Option<Arc<Db>>, cache_dir: PathBuf, dev: bool, offline: bool) -> Self {
+    pub fn new(db: Option<Arc<Db>>, writer: Option<super::writer::Writer>, cache_dir: PathBuf, dev: bool, offline: bool) -> Self {
         Runtime {
             offline,
             dev,
             db,
+            writer,
             cache_dir,
             socket: None,
             socket_task: None,
@@ -136,6 +155,15 @@ impl Runtime {
             disconnected_at: None,
             crt: None,
             ever_connected: false,
+            archive_store: HashMap::new(),
+            archive_outdated: HashMap::new(),
+            archive_forget: Vec::new(),
+            archive_forget_channels: Vec::new(),
+            archive_reconcile: Vec::new(),
+            archive_timer: None,
+            archived: HashMap::new(),
+            archive_failed: Default::default(),
+            archive_pending: false,
             _quit: None,
         }
     }
@@ -147,6 +175,7 @@ pub(super) fn restore_timeline(state: &mut ServerState, channel_id: &str, mut po
         // Root posts only in collapsed-reply-threads mode (a cache from before a switch).
         posts.retain(|(p, _)| p.root_id.is_empty());
     }
+    posts.retain(|(p, _)| !state.deleted.contains(&p.id) && !state.deleted.contains(&p.root_id));
     if posts.is_empty() {
         return;
     }
@@ -156,6 +185,8 @@ pub(super) fn restore_timeline(state: &mut ServerState, channel_id: &str, mut po
         last = last.max(p.update_at);
         order.push(p.id.clone());
         let id = p.id.clone();
+        // From the cache: not seen from the server yet this session (it may have been deleted).
+        state.unconfirmed.insert(id.clone());
         state.posts.insert(id, PostEntry { post: p, state: SendState::Sent, revealed, unsealed: false });
     }
     let tl = state.timelines.entry(channel_id.to_string()).or_default();
@@ -310,6 +341,8 @@ impl Session {
                     }
                 }
                 Change::Posts { channel_id, change } => {
+                    let order = (!matches!(change, PostsChange::Updated(_) | PostsChange::Removed(_))).then(|| self.state.timeline(&channel_id).map(|t| t.order.clone())).flatten();
+                    self.note_for_archive(order.as_ref(), &change);
                     self.rt.dirty_timelines.insert(channel_id.clone());
                     let ev = SessionEvent::Posts { channel_id, change };
                     if !events.contains(&ev) {
@@ -317,6 +350,8 @@ impl Session {
                     }
                 }
                 Change::Thread { root_id, change } => {
+                    let order = (!matches!(change, PostsChange::Updated(_) | PostsChange::Removed(_))).then(|| self.state.thread(&root_id).map(|t| t.order.clone())).flatten();
+                    self.note_for_archive(order.as_ref(), &change);
                     let ev = SessionEvent::Thread { root_id, change };
                     if !events.contains(&ev) {
                         events.push(ev);
@@ -357,10 +392,38 @@ impl Session {
                 Change::FetchThreadTotals(team) => self.queue_thread_totals(team, cx),
                 Change::Reveal(id) => self.queue_reveal(id, cx),
                 Change::Viewed(id) => self.queue_view(&id, cx),
+                Change::Outdated(id) => self.note_post_for_archive(&id),
+                Change::Forget(ids) => {
+                    for id in &ids {
+                        self.rt.archived.remove(id);
+                    }
+                    // A deleted root takes its replies along.
+                    self.unqueue_archive(|p| ids.contains(&p.id) || ids.contains(&p.root_id));
+                    self.rt.archive_forget.extend(ids);
+                    self.schedule_archive(cx);
+                }
+                Change::Reconcile(window) => {
+                    self.unqueue_archive(|p| window.drops(p));
+                    self.rt.archive_reconcile.push(window);
+                    self.schedule_archive(cx);
+                }
+                Change::ForgetChannel(id) => {
+                    let gone: Vec<Id> = self.rt.archived.keys().filter(|p| self.state.post(p).is_none_or(|e| e.post.channel_id == id)).cloned().collect();
+                    for p in gone {
+                        self.rt.archived.remove(&p);
+                    }
+                    self.unqueue_archive(|p| p.channel_id == id);
+                    self.rt.archive_forget_channels.push(id);
+                    self.schedule_archive(cx);
+                }
             }
         }
         if !fetch_users.is_empty() {
             self.ensure_users(&fetch_users, cx);
+        }
+        // Also for posts waiting for their conversation, which may be there now.
+        if std::mem::take(&mut self.rt.archive_pending) || !self.rt.archive_store.is_empty() {
+            self.schedule_archive(cx);
         }
         if connection {
             cx.emit(SessionEvent::Connection);
@@ -473,6 +536,8 @@ impl Session {
                     }
                 } else if !resumed || gap.is_some_and(|at| now_ms() - at > 60 * 60 * 1000) {
                     self.rt.disconnected_at = gap;
+                    // Events were missed; what arrives from now on is known to exist.
+                    self.state.unconfirm_posts();
                     self.sync(false, cx);
                 } else {
                     self.pump_outbox(cx);
@@ -519,6 +584,7 @@ impl Session {
             return;
         }
         self.rt.syncing = true;
+        self.state.joined.clear();
         let task = self.bg(cx, move |c| store::sync::fetch(c, full));
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -556,6 +622,7 @@ impl Session {
                     self.fetch_server_drafts(cx);
                 }
                 self.catch_up_timelines(first, cx);
+                self.sweep_archive(cx);
                 self.pump_outbox(cx);
                 crate::notify::refresh_badge_deferred(cx);
             }
@@ -575,6 +642,32 @@ impl Session {
         }
     }
 
+    /// Forgets the archive of conversations I'm no longer in (left on another device, removed
+    /// while the app was closed). The synced list alone doesn't decide: the server is asked about
+    /// each one missing from it.
+    fn sweep_archive(&mut self, cx: &mut Cx) {
+        let Some(db) = self.rt.db.clone() else { return };
+        let (server_id, owner) = (self.state.server.id.clone(), self.state.me.clone());
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let archived = cx.background_spawn(async move { db.archive_channels(&server_id, &owner).unwrap_or_default() }).await;
+            let missing = this.update(cx, |s, _| archived.into_iter().filter(|c| !s.state.members.contains_key(c)).collect::<Vec<Id>>());
+            let Some(missing) = missing.ok().filter(|m| !m.is_empty()) else { return };
+            let gone: Vec<Id> = cx
+                .background_spawn(async move {
+                    // 404: not a member; 403: not allowed to see the channel at all.
+                    let left = |e: &ApiError| matches!(e.status(), Some(403 | 404)) && !e.id().is_empty();
+                    missing.into_iter().filter(|c| client.my_channel_member(c).is_err_and(|e| left(&e))).collect()
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let changes: Vec<Change> = gone.into_iter().filter(|c| !s.state.members.contains_key(c)).map(Change::ForgetChannel).collect();
+                s.apply(changes, cx);
+            });
+        })
+        .detach();
+    }
+
     /// The cache painted at start belongs to another user (dev database shared by QA instances
     /// when the per-user key could not be made): forget it before applying the sync.
     fn drop_foreign_cache(&mut self, me: &str, cx: &mut Cx) {
@@ -585,11 +678,22 @@ impl Session {
         let connection = self.state.connection.clone();
         let channels: Vec<Id> = self.state.timelines.keys().cloned().collect();
         let local_nicknames = std::mem::take(&mut self.state.local_nicknames);
+        let previous = std::mem::take(&mut self.state.me);
         self.state = ServerState::new(server);
         self.state.connection = connection;
+        if let Some(db) = &self.rt.db {
+            if let Err(e) = db.switch_account(&self.state.server.id, &previous, me) {
+                log::warn!("couldn't set the previous account's data aside: {e}");
+            }
+            self.state.drafts = db.drafts(&self.state.server.id).unwrap_or_default();
+        }
         self.state.local_nicknames = local_nicknames;
         self.rt.dirty_drafts.clear();
         self.rt.dirty_timelines.clear();
+        // Archive work queued for the other account (its rows stay theirs: reads are per account).
+        self.rt.archive_store.clear();
+        self.rt.archive_outdated.clear();
+        self.rt.archived.clear();
         self.rt.crt = None;
         for channel_id in channels {
             cx.emit(SessionEvent::Posts { channel_id, change: PostsChange::Reset });
@@ -751,7 +855,7 @@ impl Session {
             Ok(list) => {
                 s.rt.fresh.insert(ch.clone());
                 let has_newer = !list.next_post_id.is_empty();
-                let changes = s.state.apply_page(&ch, &list, Page::Around { has_newer }, PAGE_SIZE);
+                let changes = s.state.apply_page(&ch, &list, Page::Around { has_newer, target_at: None }, PAGE_SIZE);
                 if let Some(tl) = s.state.timelines.get_mut(&ch) {
                     tl.has_older = !list.prev_post_id.is_empty() || list.order.len() >= 30;
                 }
@@ -1101,10 +1205,17 @@ impl Session {
             if e.post.message != p.message || e.post.props != p.props {
                 continue; // edited meanwhile; a new reveal is queued
             }
-            if e.revealed == r {
+            let same = e.revealed == r;
+            e.revealed = r;
+            // Also when it isn't in a timeline: an edit that can't be read must not leave the old
+            // text findable. Nothing new about a post of the cache is archived until the server
+            // has confirmed it: it may have been deleted.
+            if !(same && self.state.unconfirmed.contains(&p.id)) {
+                self.note_post_for_archive(&p.id);
+            }
+            if same {
                 continue;
             }
-            e.revealed = r;
             changes.push(Change::Posts { channel_id: p.channel_id.clone(), change: PostsChange::Updated(p.id.clone()) });
             if !p.root_id.is_empty() {
                 changes.push(Change::Thread { root_id: p.root_id.clone(), change: PostsChange::Updated(p.id.clone()) });
@@ -1118,6 +1229,228 @@ impl Session {
             }
         }
         self.apply(changes, cx);
+        if std::mem::take(&mut self.rt.archive_pending) {
+            self.schedule_archive(cx);
+        }
+    }
+
+    /// Lets the cipher learn the attachment keys of posts shown from a stored decryption (cache,
+    /// search archive): it only knows those of posts it decrypted itself. What it reads is dropped.
+    pub(super) fn learn_file_keys<'a>(&self, ids: impl IntoIterator<Item = &'a Id>, cx: &mut Cx) -> Task<()> {
+        let Some(cipher) = self.cipher.clone() else { return Task::ready(()) };
+        let posts: Vec<Post> = ids
+            .into_iter()
+            .filter_map(|id| self.state.post(id))
+            .filter(|e| e.post.is_encrypted() && matches!(&e.revealed, Some(Revealed::Text { files, .. }) if !files.is_empty()))
+            .map(|e| e.post.clone())
+            .collect();
+        if posts.is_empty() {
+            return Task::ready(());
+        }
+        cx.background_spawn(async move {
+            for p in &posts {
+                let _ = cipher.reveal(p);
+            }
+        })
+    }
+
+    // ---------------------------------------------------------------- search archive
+
+    pub(super) fn submit_write(&self, job: Box<dyn FnOnce() + Send + 'static>) {
+        match &self.rt.writer {
+            Some(w) => w.submit(job),
+            None => job(),
+        }
+    }
+
+    fn submit_write_and_wait(&self, job: Box<dyn FnOnce() + Send + 'static>) {
+        match &self.rt.writer {
+            Some(w) => w.submit_and_wait(job, Duration::from_secs(3)),
+            None => job(),
+        }
+    }
+
+    /// The server is being removed: nothing more of it may be written.
+    pub(super) fn stop_writes(&mut self) {
+        self.rt.archive_timer = None;
+        self.rt.snapshot_timer = None;
+        self.rt.archive_store.clear();
+        self.rt.archive_outdated.clear();
+        self.rt.archive_forget.clear();
+        self.rt.archive_forget_channels.clear();
+        self.rt.archive_reconcile.clear();
+        self.rt.dirty_timelines.clear();
+        self.rt.db = None;
+    }
+
+    /// "Keep decrypted history" changed. Off: forget what is queued (the purge clears the disk).
+    /// On: store the decrypted messages that are loaded.
+    pub(super) fn history_setting_changed(&mut self, keep: bool, cx: &mut Cx) {
+        self.rt.archive_store.clear();
+        self.rt.archived.clear();
+        if keep {
+            let ids: Vec<Id> = self.state.posts.keys().cloned().collect();
+            for id in ids {
+                self.note_post_for_archive(&id);
+            }
+            if std::mem::take(&mut self.rt.archive_pending) {
+                self.schedule_archive(cx);
+            }
+        }
+    }
+
+    /// Queues the decrypted posts a timeline / thread change touched for the search archive
+    /// (pages loaded, restored or scrolled back, sent, edited, decrypted), skipping ones stored
+    /// unchanged before.
+    fn note_for_archive(&mut self, order: Option<&Vec<Id>>, change: &PostsChange) {
+        let ids: Vec<Id> = match (change, order) {
+            (PostsChange::Updated(id), _) => vec![id.clone()],
+            (PostsChange::Reset, Some(o)) => o.clone(),
+            (PostsChange::Prepended(n), Some(o)) => o.iter().take(*n).cloned().collect(),
+            (PostsChange::Appended(n), Some(o)) => o.iter().rev().take(*n).cloned().collect(),
+            _ => return,
+        };
+        for id in ids {
+            self.note_post_for_archive(&id);
+        }
+    }
+
+    /// Queues one post for the archive if it is a readable encrypted post that changed since it
+    /// was last stored. One that can't be read (or was edited to plain text) has an archived
+    /// older version dropped instead.
+    fn note_post_for_archive(&mut self, id: &str) {
+        let Some(e) = self.state.posts.get(id) else { return };
+        if e.state != SendState::Sent || e.unsealed || e.post.delete_at != 0 || e.post.is_ephemeral() {
+            return;
+        }
+        let envelope = e.post.props.get(mm_api::models::E2EE_PROP);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let outdated = match &e.revealed {
+            Some(Revealed::Text { text, files, verified }) if e.post.is_encrypted() => {
+                let files: Vec<&Id> = files.iter().map(|f| &f.id).collect();
+                std::hash::Hash::hash(&(text, files, *verified as u8, envelope.map(|v| v.to_string()), &e.post.root_id, &e.post.channel_id), &mut h);
+                false
+            }
+            // Not decrypted yet: what is queued is the version before an edit.
+            None if e.post.is_encrypted() => {
+                self.rt.archive_store.remove(id);
+                self.rt.archived.remove(id);
+                return;
+            }
+            // A plain post that was never edited never was an encrypted one.
+            _ if !e.post.is_encrypted() && e.post.edit_at == 0 => return,
+            _ => {
+                std::hash::Hash::hash(&("unreadable", envelope.map(|v| v.to_string())), &mut h);
+                true
+            }
+        };
+        let mark = std::hash::Hasher::finish(&h);
+        if self.rt.archived.get(id) == Some(&mark) {
+            return;
+        }
+        self.rt.archived.insert(id.to_string(), mark);
+        if outdated {
+            self.rt.archive_store.remove(id);
+            self.rt.archive_outdated.insert(id.to_string(), e.post.props.clone());
+        } else if let Some(r) = &e.revealed {
+            self.rt.archive_outdated.remove(id);
+            self.rt.archive_store.insert(id.to_string(), (e.post.clone(), r.clone()));
+        }
+        self.rt.archive_pending = true;
+    }
+
+    /// Takes posts out of what is queued to be stored.
+    fn unqueue_archive(&mut self, gone: impl Fn(&Post) -> bool) {
+        let archived = &mut self.rt.archived;
+        self.rt.archive_store.retain(|id, (p, _)| {
+            let drop = gone(p);
+            if drop {
+                archived.remove(id);
+            }
+            !drop
+        });
+    }
+
+    /// Writes the archive changes after a short pause (they come in bursts: a page of posts).
+    pub(super) fn schedule_archive(&mut self, cx: &mut Cx) {
+        if self.rt.offline || self.rt.db.is_none() || self.rt.archive_timer.is_some() {
+            return;
+        }
+        self.rt.archive_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            // Queued on the writer inside the update: clearing the timer drops this task.
+            let _ = this.update(cx, |s, _| {
+                s.rt.archive_timer = None;
+                if let Some(job) = s.archive_job() {
+                    s.submit_write(job);
+                }
+            });
+        }));
+    }
+
+    /// The pending archive writes as a job for any thread. Removals go first: what is still
+    /// queued to be stored was taken out of the queue when a removal covered it, so it is newer.
+    pub(super) fn archive_job(&mut self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+        use std::sync::atomic::Ordering;
+        let db = self.rt.db.clone()?;
+        let server_id = self.state.server.id.clone();
+        // The archive belongs to the signed-in account.
+        let owner = self.state.me.clone();
+        if self.rt.archive_failed.swap(false, Ordering::SeqCst) {
+            // Store them again when they are next loaded.
+            let queued = &self.rt.archive_store;
+            self.rt.archived.retain(|id, _| queued.contains_key(id));
+        }
+        let mut queued = std::mem::take(&mut self.rt.archive_store);
+        if !super::keep_history() || owner.is_empty() {
+            // Nothing decrypted goes to disk; what was queued is stored again if it's turned on.
+            for id in queued.keys() {
+                self.rt.archived.remove(id);
+            }
+            queued.clear();
+        }
+        // Only channels I'm in. Others stay queued: the first message of a new conversation can
+        // arrive before the conversation does.
+        let members = &self.state.members;
+        let (store, waiting): (HashMap<_, _>, HashMap<_, _>) = queued.into_iter().partition(|(_, (p, _))| members.contains_key(&p.channel_id));
+        self.rt.archive_store = waiting;
+        let store: Vec<(Post, Revealed)> = store.into_values().collect();
+        let outdated: Vec<_> = std::mem::take(&mut self.rt.archive_outdated).into_iter().collect();
+        let forget: Vec<Id> = std::mem::take(&mut self.rt.archive_forget);
+        let channels: Vec<Id> = std::mem::take(&mut self.rt.archive_forget_channels);
+        let windows: Vec<store::ArchiveWindow> = std::mem::take(&mut self.rt.archive_reconcile);
+        if store.is_empty() && outdated.is_empty() && forget.is_empty() && channels.is_empty() && windows.is_empty() {
+            return None;
+        }
+        log::debug!("search archive: storing {}, forgetting {} posts and {} channels", store.len(), forget.len(), channels.len());
+        let failed = self.rt.archive_failed.clone();
+        Some(Box::new(move || {
+            for w in &windows {
+                match db.archive_reconcile(&server_id, w) {
+                    Ok(0) => {}
+                    Ok(n) => log::debug!("search archive: dropped {n} posts the server no longer has"),
+                    Err(e) => log::warn!("search archive: {e}"),
+                }
+            }
+            if let Err(e) = db.archive_drop_outdated(&server_id, &outdated) {
+                log::warn!("search archive: {e}");
+            }
+            if let Err(e) = db.archive_delete(&server_id, &forget) {
+                log::warn!("search archive: {e}");
+            }
+            for ch in channels {
+                if let Err(e) = db.archive_delete_channel(&server_id, &owner, &ch) {
+                    log::warn!("search archive: {e}");
+                }
+            }
+            // Checked again when the write runs: turning the setting off queues a purge behind it.
+            if super::keep_history() && !store.is_empty() {
+                if let Err(e) = db.archive_upsert(&server_id, &owner, &store) {
+                    log::warn!("search archive: {e}");
+                    failed.store(true, Ordering::SeqCst);
+                }
+            }
+        }))
     }
 
     // ---------------------------------------------------------------- persistence
@@ -1128,13 +1461,14 @@ impl Session {
         }
         self.rt.snapshot_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
-            let job = this.update(cx, |s, _| {
+            // Queued on the writer inside the update: clearing the timer drops this task (which
+            // used to cancel the write it awaited).
+            let _ = this.update(cx, |s, _| {
                 s.rt.snapshot_timer = None;
-                s.snapshot_job()
+                if let Some(job) = s.snapshot_job() {
+                    s.submit_write(job);
+                }
             });
-            if let Ok(Some(job)) = job {
-                cx.background_spawn(async move { job() }).await;
-            }
         }));
     }
 
@@ -1173,8 +1507,8 @@ impl Session {
             posts.push((ch, list));
         }
         Some(Box::new(move || {
-            // Read here, not on the main thread: the shared connection may be busy writing.
-            let keep_revealed = db.setting("e2ee.keep_history").map(|v| v != "0" && v != "false").unwrap_or(true);
+            // Read when the write runs: turning the setting off queues a purge behind this.
+            let keep_revealed = super::keep_history();
             if let Err(e) = db.save_snapshot(&server_id, &snap) {
                 log::warn!("snapshot: {e}");
             }
@@ -1310,10 +1644,15 @@ impl Session {
             let _ = db.save_draft(&sid, &k, self.state.drafts.get(&k));
         }
         self.rt.drafts_timer = None;
+        self.rt.archive_timer = None;
+        // Behind (and waiting for) the writes already queued, so nothing older lands after these.
+        if let Some(job) = self.archive_job() {
+            self.submit_write_and_wait(job);
+        }
         if self.rt.synced {
             self.rt.snapshot_timer = None;
             if let Some(job) = self.snapshot_job() {
-                job();
+                self.submit_write_and_wait(job);
             }
         }
     }

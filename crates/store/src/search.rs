@@ -3,6 +3,11 @@
 use crate::state::*;
 use mm_api::models::*;
 
+/// A message text as find-in-page compares it: lowercase, runs of whitespace as one space.
+pub fn find_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 /// Match quality of `q` (lowercase) against `text`: lower is better, None = no match.
 pub fn match_rank(text: &str, q: &str) -> Option<u32> {
     if q.is_empty() {

@@ -84,6 +84,8 @@ pub struct SearchPanel {
     /// and how many are shown.
     conversation_files: Option<Vec<FileInfo>>,
     files_shown: usize,
+    /// Lookup in the search archive (decrypted messages kept on this device) for the query.
+    archive_task: Option<Task<()>>,
     task: Option<Task<()>>,
     scroll: ScrollHandle,
     _subs: Vec<Subscription>,
@@ -157,6 +159,7 @@ impl SearchPanel {
             current: None,
             conversation_files: None,
             files_shown: FILES_PAGE,
+            archive_task: None,
             task: None,
             scroll: ScrollHandle::new(),
             _subs: subs,
@@ -253,6 +256,7 @@ impl SearchPanel {
     /// before asking the server.
     fn search(&mut self, delay: bool, cx: &mut Context<Self>) {
         let text = self.query.read(cx).value().trim().to_string();
+        self.archive_task = None;
         self.hints.retain(|_| delay);
         // A conversation's files: its latest ones right away, narrowed by name as you type.
         if let (SearchSource::Files, SearchScope::Channel(id)) = (self.source, &self.scope) {
@@ -286,6 +290,7 @@ impl SearchPanel {
             self.results = Results::Idle;
             self.last_query.clear();
             self.local_ids.clear();
+            self.archive_task = None;
             self.server_ids.clear();
             self.server_pending = false;
             self.task = None;
@@ -325,6 +330,7 @@ impl SearchPanel {
             self.server_error = None;
             self.server_pending = ask_server;
             self.refresh_local(cx);
+            self.search_archive(&text, cx);
             if !ask_server {
                 // Only a filter still being typed: keep showing the start screen.
                 if LocalQuery::parse(&text).is_none() {
@@ -451,6 +457,39 @@ impl SearchPanel {
         let state = &self.session.read(cx).state;
         state.timeline(id).is_some_and(|t| t.has_older && !t.loading_older)
             && state.posts.values().any(|e| &e.post.channel_id == id && e.post.is_encrypted())
+    }
+
+    /// Looks the query up in the search archive: matching decrypted messages that aren't loaded
+    /// are added to the session (and checked with the server), then found like loaded ones. All
+    /// filters go to the database, so its result limit never hides older matches.
+    fn search_archive(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.archive_task = None;
+        let Some(q) = LocalQuery::parse(text) else { return };
+        let Some(lookup) = q.archive_lookup(&self.scope, &self.session.read(cx).state) else { return };
+        let task = self.session.update(cx, |s, cx| s.search_archive(lookup, cx));
+        let online = self.session.read(cx).state.connection == crate::session::Connection::Online;
+        self.archive_task = Some(cx.spawn(async move |this, cx| {
+            let (_, check) = task.await;
+            // Shown once checked with the server, but without a (quick) answer as they are.
+            let unchecked = this.clone();
+            let show = cx.spawn(async move |cx| {
+                if online {
+                    cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                }
+                unchecked.update(cx, |this, cx| this.archive_searched(cx)).ok();
+            });
+            check.await;
+            drop(show);
+            this.update(cx, |this, cx| this.archive_searched(cx)).ok();
+        }));
+    }
+
+    /// Also when nothing is left: a message shown so far may turn out to be deleted.
+    fn archive_searched(&mut self, cx: &mut Context<Self>) {
+        if self.source == SearchSource::Messages {
+            self.refresh_local(cx);
+            cx.notify();
+        }
     }
 
     /// Recomputes the matches among loaded messages and the merged list.
@@ -823,7 +862,7 @@ impl SearchPanel {
                         .text_size(px(metrics::SMALL_FONT))
                         .text_color(color(palette::MUTED))
                         .text_center()
-                        .child("Encrypted messages are only found once they're loaded."),
+                        .child("Encrypted messages are found once this device has loaded them."),
                 )
                 .child(
                     gpui_component::button::Button::new("search-older")
@@ -1079,6 +1118,60 @@ impl LocalQuery {
             .join(" ")
     }
 
+    /// The archive lookup for this query in `scope`; `None` when it can't match anything (an
+    /// unknown person or channel).
+    fn archive_lookup(&self, scope: &SearchScope, state: &crate::session::ServerState) -> Option<crate::session::ArchiveLookup> {
+        let mut channels: Option<Vec<Id>> = match scope {
+            SearchScope::Channel(c) => Some(vec![c.clone()]),
+            SearchScope::Team(t) => Some(state.channels.values().filter(|c| c.team_id.is_empty() || c.team_id == *t).map(|c| c.id.clone()).collect()),
+            SearchScope::All => None,
+        };
+        if !self.within.is_empty() {
+            let named: Vec<Id> = state
+                .channels
+                .values()
+                .filter(|c| {
+                    let peer = state.dm_peer(&c.id).map(|u| format!("@{}", u.username.to_lowercase()));
+                    self.within.iter().any(|w| c.name.to_lowercase() == *w || c.display_name.to_lowercase() == *w || peer.as_deref() == Some(w.as_str()))
+                })
+                .map(|c| c.id.clone())
+                .collect();
+            channels = Some(match channels {
+                Some(scope) => named.into_iter().filter(|c| scope.contains(c)).collect(),
+                None => named,
+            });
+        }
+        let users: Option<Vec<Id>> = (!self.from.is_empty()).then(|| {
+            state.users.values().filter(|u| self.from.contains(&u.username.to_lowercase())).map(|u| u.id.clone()).collect()
+        });
+        if channels.as_ref().is_some_and(|c| c.is_empty()) || users.as_ref().is_some_and(|u| u.is_empty()) {
+            return None;
+        }
+        // Dates are days in the local time zone: [start of day, start of next day).
+        let day = |d: &str, next: bool| -> Option<i64> {
+            let date: jiff::civil::Date = d.parse().ok()?;
+            let date = if next { date.tomorrow().ok()? } else { date };
+            Some(date.to_zoned(jiff::tz::TimeZone::system()).ok()?.timestamp().as_millisecond())
+        };
+        let mut from = self.after.as_deref().and_then(|d| day(d, true));
+        let mut to = self.before.as_deref().and_then(|d| day(d, false));
+        if let Some(d) = self.on.as_deref() {
+            from = from.max(day(d, false));
+            to = match (to, day(d, true)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Some(crate::session::ArchiveLookup {
+            phrase: rustymatter_store::search::find_text(&self.phrase),
+            exclude: self.exclude.iter().map(|w| rustymatter_store::search::find_text(w)).collect(),
+            channels,
+            users,
+            from,
+            to,
+        })
+    }
+
     fn matches(&self, e: &crate::session::PostEntry, state: &crate::session::ServerState) -> bool {
         let text = e.text();
         if !self.phrase.is_empty() && !text_matches(text, &self.phrase) {
@@ -1089,7 +1182,7 @@ impl LocalQuery {
         }
         if !self.from.is_empty() {
             let author = state.users.get(&e.post.user_id).map(|u| u.username.to_lowercase()).unwrap_or_default();
-            if !self.from.iter().any(|f| *f == author) {
+            if !self.from.contains(&author) {
                 return false;
             }
         }
@@ -1202,6 +1295,31 @@ mod local_search_tests {
         // A filter still being typed doesn't empty the results.
         assert_eq!(found(&st, "barely from:"), vec!["p1", "p3"]);
         assert_eq!(found(&st, "barely on:2026-1"), vec!["p1", "p3"]);
+    }
+
+    #[test]
+    fn archive_lookups_carry_every_filter() {
+        use super::SearchScope;
+        let st = state();
+        let q = LocalQuery::parse("in:@bruno from:Bruno  Hello  World -Skip on:2026-12-21").unwrap();
+        let l = q.archive_lookup(&SearchScope::All, &st).unwrap();
+        assert_eq!(l.phrase, "hello world");
+        assert_eq!(l.exclude, vec!["skip"]);
+        assert_eq!(l.channels, Some(vec!["dm".to_string()]));
+        assert_eq!(l.users, Some(vec!["b".to_string()]));
+        let (from, to) = (l.from.unwrap(), l.to.unwrap());
+        // One local day.
+        assert!(to - from >= 23 * 3_600_000 && to - from <= 25 * 3_600_000);
+        assert_eq!(crate::ui::time::iso_date(from), "2026-12-21");
+        assert_eq!(crate::ui::time::iso_date(to - 1), "2026-12-21");
+        // before/after are exclusive of the day itself.
+        let l = LocalQuery::parse("x after:2026-12-20 before:2026-12-22").unwrap().archive_lookup(&SearchScope::All, &st).unwrap();
+        assert_eq!(crate::ui::time::iso_date(l.from.unwrap()), "2026-12-21");
+        assert_eq!(crate::ui::time::iso_date(l.to.unwrap() - 1), "2026-12-21");
+        // In one conversation, in: another one finds nothing; unknown people too.
+        assert!(LocalQuery::parse("x in:dev").unwrap().archive_lookup(&SearchScope::Channel("dm".into()), &st).is_none());
+        assert!(LocalQuery::parse("x from:nobody").unwrap().archive_lookup(&SearchScope::All, &st).is_none());
+        assert_eq!(LocalQuery::parse("x").unwrap().archive_lookup(&SearchScope::Channel("dm".into()), &st).unwrap().channels, Some(vec!["dm".to_string()]));
     }
 
     #[test]
