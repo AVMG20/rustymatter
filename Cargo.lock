@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "mm-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-channel",
  "fastrand",
@@ -6142,7 +6142,7 @@ dependencies = [
 
 [[package]]
 name = "rustymatter"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6179,7 +6179,7 @@ dependencies = [
 
 [[package]]
 name = "rustymatter-crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -6200,7 +6200,7 @@ dependencies = [
 
 [[package]]
 name = "rustymatter-markdown"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pulldown-cmark",
  "unicode-segmentation",
@@ -6208,7 +6208,7 @@ dependencies = [
 
 [[package]]
 name = "rustymatter-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-channel",
