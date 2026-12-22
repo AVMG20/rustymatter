@@ -1120,7 +1120,7 @@ impl LocalQuery {
 
     /// The archive lookup for this query in `scope`; `None` when it can't match anything (an
     /// unknown person or channel).
-    fn archive_lookup(&self, scope: &SearchScope, state: &crate::session::ServerState) -> Option<crate::session::ArchiveLookup> {
+    fn archive_lookup(&self, scope: &SearchScope, state: &crate::session::ServerState) -> Option<rustymatter_store::ArchiveQuery> {
         let mut channels: Option<Vec<Id>> = match scope {
             SearchScope::Channel(c) => Some(vec![c.clone()]),
             SearchScope::Team(t) => Some(state.channels.values().filter(|c| c.team_id.is_empty() || c.team_id == *t).map(|c| c.id.clone()).collect()),
@@ -1162,13 +1162,14 @@ impl LocalQuery {
                 (a, b) => a.or(b),
             };
         }
-        Some(crate::session::ArchiveLookup {
+        Some(rustymatter_store::ArchiveQuery {
             phrase: rustymatter_store::search::find_text(&self.phrase),
             exclude: self.exclude.iter().map(|w| rustymatter_store::search::find_text(w)).collect(),
             channels,
             users,
             from,
             to,
+            limit: 500,
         })
     }
 

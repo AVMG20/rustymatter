@@ -95,12 +95,9 @@ pub(super) struct Runtime {
     pub archive_outdated: HashMap<Id, mm_api::models::JsonMap>,
     pub archive_forget: Vec<Id>,
     pub archive_forget_channels: Vec<Id>,
-    pub archive_reconcile: Vec<store::ArchiveWindow>,
     pub archive_timer: Option<Task<()>>,
     /// What was last written to the archive per post (text and edit), to skip unchanged ones.
     pub archived: HashMap<Id, u64>,
-    /// A write to the archive failed: nothing counts as stored any more.
-    pub archive_failed: Arc<std::sync::atomic::AtomicBool>,
     /// `note_for_archive` queued something: schedule a write after this batch of changes.
     pub archive_pending: bool,
     pub _quit: Option<Subscription>,
@@ -159,10 +156,8 @@ impl Runtime {
             archive_outdated: HashMap::new(),
             archive_forget: Vec::new(),
             archive_forget_channels: Vec::new(),
-            archive_reconcile: Vec::new(),
             archive_timer: None,
             archived: HashMap::new(),
-            archive_failed: Default::default(),
             archive_pending: false,
             _quit: None,
         }
@@ -392,7 +387,6 @@ impl Session {
                 Change::FetchThreadTotals(team) => self.queue_thread_totals(team, cx),
                 Change::Reveal(id) => self.queue_reveal(id, cx),
                 Change::Viewed(id) => self.queue_view(&id, cx),
-                Change::Outdated(id) => self.note_post_for_archive(&id),
                 Change::Forget(ids) => {
                     for id in &ids {
                         self.rt.archived.remove(id);
@@ -402,11 +396,7 @@ impl Session {
                     self.rt.archive_forget.extend(ids);
                     self.schedule_archive(cx);
                 }
-                Change::Reconcile(window) => {
-                    self.unqueue_archive(|p| window.drops(p));
-                    self.rt.archive_reconcile.push(window);
-                    self.schedule_archive(cx);
-                }
+                Change::CheckArchive { channel_id, from, to } => self.check_archive(channel_id, from, to, cx),
                 Change::ForgetChannel(id) => {
                     let gone: Vec<Id> = self.rt.archived.keys().filter(|p| self.state.post(p).is_none_or(|e| e.post.channel_id == id)).cloned().collect();
                     for p in gone {
@@ -584,7 +574,6 @@ impl Session {
             return;
         }
         self.rt.syncing = true;
-        self.state.joined.clear();
         let task = self.bg(cx, move |c| store::sync::fetch(c, full));
         cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -640,6 +629,66 @@ impl Session {
             self.rt.resync_queued = false;
             self.sync(full, cx);
         }
+    }
+
+    /// A catch-up reports every change and deletion since the timeline was loaded or cached: what
+    /// is left of it exists. Cached messages reach the archive here.
+    pub(super) fn timeline_confirmed(&mut self, channel_id: &str, cx: &mut Cx) {
+        let ids = self.state.timeline(channel_id).map(|t| t.order.clone()).unwrap_or_default();
+        for id in &ids {
+            self.state.unconfirmed.remove(id);
+            self.note_post_for_archive(id);
+        }
+        if std::mem::take(&mut self.rt.archive_pending) {
+            self.schedule_archive(cx);
+        }
+    }
+
+    /// Asks the server about archived posts of a loaded stretch that didn't come with it.
+    fn check_archive(&mut self, channel_id: Id, from: i64, to: i64, cx: &mut Cx) {
+        let Some(db) = self.rt.db.clone().filter(|_| !self.rt.offline) else { return };
+        let (server_id, owner) = (self.state.server.id.clone(), self.state.me.clone());
+        cx.spawn(async move |this, cx| {
+            let archived = cx.background_spawn(async move { db.archive_ids(&server_id, &owner, &channel_id, from, to).unwrap_or_default() }).await;
+            let check = this.update(cx, |s, cx| {
+                let missing = archived.into_iter().filter(|id| s.state.post(id).is_none() || s.state.unconfirmed.contains(id)).collect();
+                s.verify_archived(missing, cx)
+            });
+            if let Ok(check) = check {
+                check.await;
+            }
+        })
+        .detach();
+    }
+
+    /// Checks archived posts with the server: ones it no longer has are forgotten and unloaded,
+    /// edited ones decrypted again. Without an answer they stay as they are.
+    pub(super) fn verify_archived(&self, ids: Vec<Id>, cx: &mut Cx) -> Task<()> {
+        if ids.is_empty() || self.rt.offline {
+            return Task::ready(());
+        }
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = ids.clone();
+            let answer = cx.background_spawn(async move { client.existing_posts(&asked) }).await;
+            let _ = this.update(cx, |s, cx| match answer {
+                Ok((posts, withheld_until)) => {
+                    let live: Vec<Post> = posts.into_iter().filter(|p| p.delete_at == 0).collect();
+                    let present: HashSet<&str> = live.iter().map(|p| p.id.as_str()).collect();
+                    // Posts the server withholds (history limit) still exist.
+                    let exists = |id: &Id| withheld_until > 0 && s.state.post(id).is_none_or(|e| e.post.create_at <= withheld_until);
+                    let gone: Vec<Id> = ids.iter().filter(|id| !present.contains(id.as_str()) && !exists(id)).cloned().collect();
+                    let mut changes = s.state.add_loose_posts(&live);
+                    if !gone.is_empty() {
+                        log::debug!("search archive: {} archived posts no longer exist", gone.len());
+                        changes.extend(s.state.unload_deleted(&gone));
+                        changes.push(Change::Forget(gone));
+                    }
+                    s.apply(changes, cx);
+                }
+                Err(e) => log::info!("search archive: couldn't check posts with the server: {e}"),
+            });
+        })
     }
 
     /// Forgets the archive of conversations I'm no longer in (left on another device, removed
@@ -767,6 +816,7 @@ impl Session {
                         s.rt.fresh.insert(ch.clone());
                         let changes = s.state.apply_page(&ch, &list, Page::Since, PAGE_SIZE);
                         s.apply(changes, cx);
+                        s.timeline_confirmed(&ch, cx);
                     }
                     Err(e) => log::warn!("catch-up of {ch} failed: {e}"),
                 }
@@ -855,7 +905,7 @@ impl Session {
             Ok(list) => {
                 s.rt.fresh.insert(ch.clone());
                 let has_newer = !list.next_post_id.is_empty();
-                let changes = s.state.apply_page(&ch, &list, Page::Around { has_newer, target_at: None }, PAGE_SIZE);
+                let changes = s.state.apply_page(&ch, &list, Page::Around { has_newer }, PAGE_SIZE);
                 if let Some(tl) = s.state.timelines.get_mut(&ch) {
                     tl.has_older = !list.prev_post_id.is_empty() || list.order.len() >= 30;
                 }
@@ -1278,7 +1328,6 @@ impl Session {
         self.rt.archive_outdated.clear();
         self.rt.archive_forget.clear();
         self.rt.archive_forget_channels.clear();
-        self.rt.archive_reconcile.clear();
         self.rt.dirty_timelines.clear();
         self.rt.db = None;
     }
@@ -1391,16 +1440,10 @@ impl Session {
     /// The pending archive writes as a job for any thread. Removals go first: what is still
     /// queued to be stored was taken out of the queue when a removal covered it, so it is newer.
     pub(super) fn archive_job(&mut self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
-        use std::sync::atomic::Ordering;
         let db = self.rt.db.clone()?;
         let server_id = self.state.server.id.clone();
         // The archive belongs to the signed-in account.
         let owner = self.state.me.clone();
-        if self.rt.archive_failed.swap(false, Ordering::SeqCst) {
-            // Store them again when they are next loaded.
-            let queued = &self.rt.archive_store;
-            self.rt.archived.retain(|id, _| queued.contains_key(id));
-        }
         let mut queued = std::mem::take(&mut self.rt.archive_store);
         if !super::keep_history() || owner.is_empty() {
             // Nothing decrypted goes to disk; what was queued is stored again if it's turned on.
@@ -1418,20 +1461,11 @@ impl Session {
         let outdated: Vec<_> = std::mem::take(&mut self.rt.archive_outdated).into_iter().collect();
         let forget: Vec<Id> = std::mem::take(&mut self.rt.archive_forget);
         let channels: Vec<Id> = std::mem::take(&mut self.rt.archive_forget_channels);
-        let windows: Vec<store::ArchiveWindow> = std::mem::take(&mut self.rt.archive_reconcile);
-        if store.is_empty() && outdated.is_empty() && forget.is_empty() && channels.is_empty() && windows.is_empty() {
+        if store.is_empty() && outdated.is_empty() && forget.is_empty() && channels.is_empty() {
             return None;
         }
         log::debug!("search archive: storing {}, forgetting {} posts and {} channels", store.len(), forget.len(), channels.len());
-        let failed = self.rt.archive_failed.clone();
         Some(Box::new(move || {
-            for w in &windows {
-                match db.archive_reconcile(&server_id, w) {
-                    Ok(0) => {}
-                    Ok(n) => log::debug!("search archive: dropped {n} posts the server no longer has"),
-                    Err(e) => log::warn!("search archive: {e}"),
-                }
-            }
             if let Err(e) = db.archive_drop_outdated(&server_id, &outdated) {
                 log::warn!("search archive: {e}");
             }
@@ -1447,7 +1481,6 @@ impl Session {
             if super::keep_history() && !store.is_empty() {
                 if let Err(e) = db.archive_upsert(&server_id, &owner, &store) {
                     log::warn!("search archive: {e}");
-                    failed.store(true, Ordering::SeqCst);
                 }
             }
         }))

@@ -142,20 +142,14 @@ impl Session {
                     Ok((older, newer, post)) => {
                         let has_older = older.order.len() >= 30;
                         let has_newer = newer.order.len() >= 30;
-                        let mut list = PostList {
-                            prev_post_id: older.prev_post_id.clone(),
-                            next_post_id: newer.next_post_id.clone(),
-                            first_inaccessible_post_time: older.first_inaccessible_post_time.max(newer.first_inaccessible_post_time),
-                            ..Default::default()
-                        };
-                        let target_at = Some(post.create_at);
+                        let mut list = PostList::default();
                         for l in [older, newer] {
                             list.order.extend(l.order);
                             list.posts.extend(l.posts);
                         }
                         list.order.push(post.id.clone());
                         list.posts.insert(post.id.clone(), post);
-                        let changes = s.state.apply_page(&ch, &list, Page::Around { has_newer, target_at }, u32::MAX);
+                        let changes = s.state.apply_page(&ch, &list, Page::Around { has_newer }, u32::MAX);
                         if let Some(tl) = s.state.timelines.get_mut(&ch) {
                             tl.has_older = has_older;
                         }
@@ -837,20 +831,15 @@ impl Session {
         let changes: Vec<Change> = self.state.apply_deleted(&entry.post).into_iter().filter(|c| !matches!(c, Change::Forget(_))).collect();
         self.apply(changes, cx);
         let pid = post_id.to_string();
-        self.state.deleting.insert(pid.clone());
         self.call(cx, move |c| c.delete_post(&pid), move |s, r, cx| match r {
-            // Not when the server announced the deletion and only its answer got lost.
-            Err(e) if s.state.deleting.remove(&entry.post.id) && !e.is_not_found() => {
+            Err(e) if !e.is_not_found() => {
                 let mut p = entry.post.clone();
                 p.update_at = now_ms();
                 let changes = s.state.undelete(p, replies);
                 s.apply(changes, cx);
                 s.toast_error("Couldn't delete the message", &e, cx);
             }
-            _ => {
-                s.state.deleting.remove(&entry.post.id);
-                s.apply(vec![Change::Forget(vec![entry.post.id.clone()])], cx)
-            }
+            _ => s.apply(vec![Change::Forget(vec![entry.post.id.clone()])], cx),
         });
     }
 
@@ -1644,24 +1633,13 @@ impl Session {
     /// server: posts it no longer has are dropped (and forgotten), edited ones decrypted again.
     /// Without a network answer the archived version stays. Resolves to what was found and that
     /// check, which runs as long as it is held.
-    pub fn search_archive(&mut self, q: ArchiveLookup, cx: &mut Cx) -> Task<(Vec<Id>, Task<()>)> {
+    pub fn search_archive(&mut self, q: store::ArchiveQuery, cx: &mut Cx) -> Task<(Vec<Id>, Task<()>)> {
         let Some(db) = self.rt.db.clone() else { return Task::ready((Vec::new(), Task::ready(()))) };
         let (server_id, owner) = (self.state.server.id.clone(), self.state.me.clone());
-        let client = self.client.clone();
-        let offline = self.rt.offline;
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_spawn(async move {
-                    let query = store::ArchiveQuery {
-                        phrase: &q.phrase,
-                        exclude: &q.exclude,
-                        channels: q.channels.as_deref(),
-                        users: q.users.as_deref(),
-                        from: q.from,
-                        to: q.to,
-                        limit: 500,
-                    };
-                    db.archive_search(&server_id, &owner, &query).unwrap_or_else(|e| {
+                    db.archive_search(&server_id, &owner, &q).unwrap_or_else(|e| {
                         log::warn!("search archive: {e}");
                         Vec::new()
                     })
@@ -1678,35 +1656,12 @@ impl Session {
                 return (Vec::new(), Task::ready(()));
             };
             keys.await;
-            if check.is_empty() || offline {
-                return (ids, Task::ready(()));
-            }
             let checked = cx.spawn(async move |cx| {
                 // Not for every key typed: a newer search drops this one while it waits.
                 cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
-                let asked = check.clone();
-                let answer = cx.background_spawn(async move { client.existing_posts(&asked) }).await;
-                let _ = this.update(cx, |s, cx| match answer {
-                    Ok((posts, withheld_until)) => {
-                        let live: Vec<Post> = posts.into_iter().filter(|p| p.delete_at == 0).collect();
-                        let present: std::collections::HashSet<&str> = live.iter().map(|p| p.id.as_str()).collect();
-                        // Posts the server withholds (history limit) still exist.
-                        let gone: Vec<Id> = check
-                            .iter()
-                            .filter(|id| !present.contains(id.as_str()))
-                            .filter(|id| withheld_until == 0 || s.state.post(id).is_some_and(|e| e.post.create_at > withheld_until))
-                            .cloned()
-                            .collect();
-                        let mut changes = s.state.add_loose_posts(&live);
-                        changes.extend(s.state.unload_deleted(&gone));
-                        if !gone.is_empty() {
-                            log::debug!("search archive: {} archived posts no longer exist", gone.len());
-                            changes.push(Change::Forget(gone));
-                        }
-                        s.apply(changes, cx);
-                    }
-                    Err(e) => log::info!("search archive: couldn't check results with the server: {e}"),
-                });
+                if let Ok(check) = this.update(cx, |s, cx| s.verify_archived(check, cx)) {
+                    check.await;
+                }
             });
             (ids, checked)
         })
@@ -1968,17 +1923,4 @@ fn _unused(_: SidebarCategories) {}
 fn is_command(new: &NewPost) -> bool {
     let msg = new.message.trim_start();
     msg.starts_with('/') && !msg.starts_with("//") && new.file_ids.is_empty() && !new.props.contains_key(mm_api::models::E2EE_PROP)
-}
-
-/// An archive lookup made on the main thread (see `Session::search_archive`).
-#[derive(Debug, Clone, Default)]
-pub struct ArchiveLookup {
-    /// In `store::search::find_text` form (lowercase, single spaces); empty = any.
-    pub phrase: String,
-    pub exclude: Vec<String>,
-    pub channels: Option<Vec<Id>>,
-    pub users: Option<Vec<Id>>,
-    /// `create_at` from (inclusive) / to (exclusive).
-    pub from: Option<i64>,
-    pub to: Option<i64>,
 }

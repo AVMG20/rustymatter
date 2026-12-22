@@ -11,7 +11,6 @@ mod writer;
 #[cfg(test)]
 mod archive_tests;
 
-pub use actions::ArchiveLookup;
 #[cfg(debug_assertions)]
 mod selftest;
 

@@ -513,60 +513,6 @@ fn archived_posts_are_adopted_without_overwriting_loaded_ones() {
 }
 
 #[test]
-fn pages_and_threads_reconcile_the_search_archive() {
-    let mut s = state();
-    loaded_dm(&mut s);
-    let page = |posts: &[(&str, i64, i64)]| {
-        let mut list = PostList::default();
-        for (id, at, del) in posts {
-            let mut p = post(id, "c1", "u2", *at);
-            p.delete_at = *del;
-            list.order.push(p.id.clone());
-            list.posts.insert(p.id.clone(), p);
-        }
-        list
-    };
-    let window = |out: &[Change]| out.iter().find_map(|c| if let Change::Reconcile(w) = c { Some(w.clone()) } else { None });
-    // A post known only from the archive (maybe deleted meanwhile) is not vouched for.
-    s.posts.insert("ghost".into(), PostEntry::sent(post("ghost", "c1", "u2", 30)));
-    s.unconfirmed.insert("ghost".into());
-    // Newest page, not full: the whole channel is known.
-    let out = s.apply_page("c1", &page(&[("p1", 10, 0), ("p2", 20, 0), ("gone", 15, 99)]), Page::Latest, 60);
-    assert!(out.contains(&Change::Forget(vec!["gone".into()])));
-    let w = window(&out).unwrap();
-    assert_eq!((w.from, w.to, w.root_id.clone()), (i64::MIN, i64::MAX, None));
-    assert!(w.keep.contains(&"p1".to_string()) && w.keep.contains(&"p2".to_string()));
-    assert!(!w.keep.contains(&"ghost".to_string()) && !w.keep.contains(&"gone".to_string()));
-    // A full newest page: older posts exist, so its oldest millisecond is left out.
-    let w = window(&s.apply_page("c1", &page(&[("p1", 10, 0), ("p2", 20, 0)]), Page::Latest, 2)).unwrap();
-    assert_eq!((w.from, w.to), (11, i64::MAX));
-    // A full older page: between its edges; not full: everything before it too.
-    let w = window(&s.apply_page("c1", &page(&[("o1", 3, 0), ("o2", 5, 0)]), Page::Older, 2)).unwrap();
-    assert_eq!((w.from, w.to), (4, 4));
-    let w = window(&s.apply_page("c1", &page(&[("o0", 1, 0)]), Page::Older, 2)).unwrap();
-    assert_eq!((w.from, w.to), (i64::MIN, 0));
-    // A live post that arrived meanwhile is kept.
-    s.receive_post(post("live", "c1", "u2", 40));
-    let w = window(&s.apply_page("c1", &page(&[("p1", 10, 0)]), Page::Latest, 60)).unwrap();
-    assert!(w.keep.contains(&"live".to_string()));
-    // A `since` page only reports deletions: it is not a complete stretch.
-    let out = s.apply_page("c1", &page(&[("p1", 10, 50)]), Page::Since, 60);
-    assert!(out.contains(&Change::Forget(vec!["p1".into()])));
-    assert!(window(&out).is_none());
-    // A thread comes complete.
-    let mut thread = PostList::default();
-    let root = post("p2", "c1", "u2", 20);
-    let mut reply = post("r1", "c1", "me", 30);
-    reply.root_id = "p2".into();
-    for p in [root, reply] {
-        thread.order.push(p.id.clone());
-        thread.posts.insert(p.id.clone(), p);
-    }
-    let w = window(&s.apply_thread("p2", &thread)).unwrap();
-    assert_eq!((w.root_id.as_deref(), w.from, w.to, w.keep.clone()), (Some("p2"), i64::MIN, i64::MAX, vec!["r1".to_string()]));
-}
-
-#[test]
 fn ended_memberships_forget_their_archive() {
     let mut s = state();
     // A browsed channel I'm not a member of: archived posts from it are not shown.
@@ -601,39 +547,6 @@ fn dm_page(posts: &[(&str, i64)]) -> PostList {
     list
 }
 
-fn windows(out: &[Change]) -> Vec<ArchiveWindow> {
-    out.iter().filter_map(|c| if let Change::Reconcile(w) = c { Some(w.clone()) } else { None }).collect()
-}
-
-#[test]
-fn posts_deleted_while_disconnected_are_unloaded_and_not_vouched_for() {
-    let mut s = state();
-    s.apply_page("d1", &dm_page(&[("a", 10), ("b", 20)]), Page::Latest, 60);
-    // Slept: the timeline was dropped but its posts are still loaded; `b` was deleted meanwhile.
-    s.unconfirm_posts();
-    s.timelines.remove("d1");
-    let out = s.apply_page("d1", &dm_page(&[("a", 10)]), Page::Latest, 60);
-    assert_eq!(windows(&out)[0].keep, vec!["a".to_string()]);
-    assert!(s.post("a").is_some() && s.post("b").is_none());
-}
-
-#[test]
-fn incomplete_pages_do_not_drop_archived_posts() {
-    let mut s = state();
-    let edges = |w: &[ArchiveWindow]| w.iter().map(|w| (w.from, w.to)).collect::<Vec<_>>();
-    // Loaded around a post: others of its millisecond are in neither half.
-    let out = s.apply_page("d1", &dm_page(&[("o", 10), ("t", 20), ("n", 30)]), Page::Around { has_newer: false, target_at: Some(20) }, u32::MAX);
-    assert_eq!(edges(&windows(&out)), vec![(11, 19), (21, i64::MAX)]);
-    // Fewer posts than asked for, but the server says there are older ones.
-    let mut page = dm_page(&[("p", 10), ("q", 20)]);
-    page.prev_post_id = "older".into();
-    assert_eq!(edges(&windows(&s.apply_page("d1", &page, Page::Latest, 60))), vec![(11, i64::MAX)]);
-    // Older posts withheld by a history limit aren't deleted.
-    let mut page = dm_page(&[("p", 10), ("q", 20)]);
-    page.first_inaccessible_post_time = 5;
-    assert_eq!(edges(&windows(&s.apply_page("d1", &page, Page::Latest, 60))), vec![(6, i64::MAX)]);
-}
-
 #[test]
 fn late_answers_do_not_bring_deleted_posts_back() {
     let mut s = state();
@@ -646,25 +559,6 @@ fn late_answers_do_not_bring_deleted_posts_back() {
     let (ids, _) = s.adopt_archived(vec![(b, Revealed::Text { text: "b".into(), files: Vec::new(), verified: Trust::Trusted })]);
     assert!(ids.is_empty() && s.post("b").is_none());
     assert_eq!(s.timeline("d1").unwrap().order, vec!["a".to_string()]);
-}
-
-#[test]
-fn a_conversation_joined_during_a_sync_is_not_lost() {
-    let mut s = state();
-    s.joined.clear(); // the sync starts
-    s.upsert_channel(ch("d2", "", ChannelType::Direct, "me__u3"));
-    s.upsert_member(member("d2"));
-    // Its list was made before.
-    let list = || (vec![ch("c1", "t1", ChannelType::Open, "dev")], vec![member("c1")]);
-    let (c, m) = list();
-    let out = s.set_channels(c, m);
-    assert!(!out.iter().any(|c| matches!(c, Change::Posts { channel_id, .. } if channel_id == "d2")));
-    assert!(!s.members.contains_key("d1"));
-    assert!(s.members.contains_key("d2") && s.channels.contains_key("d2"));
-    // The next sync knows better.
-    let (c, m) = list();
-    s.set_channels(c, m);
-    assert!(!s.members.contains_key("d2"));
 }
 
 #[test]
@@ -745,4 +639,17 @@ fn answers_without_thread_details_keep_them() {
     let bare = Post { last_reply_at: 0, is_following: None, participants: Vec::new(), ..root.clone() };
     assert!(s.add_loose_posts(&[bare]).iter().all(|c| !matches!(c, Change::Posts { .. })));
     assert_eq!(s.post("root").unwrap().post, root);
+}
+
+#[test]
+fn loaded_stretches_are_checked_for_deleted_archived_posts() {
+    let mut s = state();
+    let checked = |out: Vec<Change>| out.into_iter().find_map(|c| if let Change::CheckArchive { from, to, .. } = c { Some((from, to)) } else { None });
+    let p = dm_page(&[("a", 10), ("b", 20)]);
+    // Everything newer than the oldest one; all of it when nothing is older.
+    assert_eq!(checked(s.apply_page("d1", &p, Page::Latest, 2)), Some((10, i64::MAX)));
+    assert_eq!(checked(s.apply_page("d1", &p, Page::Latest, 60)), Some((i64::MIN, i64::MAX)));
+    assert_eq!(checked(s.apply_page("d1", &p, Page::Older, 2)), Some((10, 20)));
+    // `since` reports deletions itself.
+    assert_eq!(checked(s.apply_page("d1", &p, Page::Since, 60)), None);
 }

@@ -99,11 +99,11 @@ const LOCAL_NICKNAMES_KEY: &str = "local_nicknames";
 /// [`crate::search::find_text`]'s form of the text; `from` (inclusive) / `to` (exclusive) bound
 /// `create_at`; `channels` / `users` narrow it when given (empty = nothing).
 #[derive(Debug, Clone, Default)]
-pub struct ArchiveQuery<'a> {
-    pub phrase: &'a str,
-    pub exclude: &'a [String],
-    pub channels: Option<&'a [Id]>,
-    pub users: Option<&'a [Id]>,
+pub struct ArchiveQuery {
+    pub phrase: String,
+    pub exclude: Vec<String>,
+    pub channels: Option<Vec<Id>>,
+    pub users: Option<Vec<Id>>,
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub limit: usize,
@@ -167,64 +167,16 @@ impl Db {
                  create_at INTEGER NOT NULL, json TEXT NOT NULL, revealed_json TEXT,
                  PRIMARY KEY(server_id, id));
              CREATE INDEX IF NOT EXISTS posts_by_channel ON posts(server_id, channel_id, create_at);
-             DROP TABLE IF EXISTS search_posts;
              CREATE TABLE IF NOT EXISTS search_archive(server_id TEXT NOT NULL, owner TEXT NOT NULL, id TEXT NOT NULL,
                  channel_id TEXT NOT NULL, root_id TEXT NOT NULL, user_id TEXT NOT NULL, create_at INTEGER NOT NULL,
                  text TEXT NOT NULL, json TEXT NOT NULL, revealed_json TEXT NOT NULL, PRIMARY KEY(server_id, owner, id));
              CREATE INDEX IF NOT EXISTS search_archive_by_channel ON search_archive(server_id, owner, channel_id, create_at);
-             CREATE INDEX IF NOT EXISTS search_archive_by_time ON search_archive(server_id, channel_id, create_at);
              CREATE INDEX IF NOT EXISTS search_archive_by_root ON search_archive(server_id, root_id);
              CREATE INDEX IF NOT EXISTS search_archive_by_id ON search_archive(server_id, id);
              CREATE TABLE IF NOT EXISTS e2ee(server_id TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL,
                  PRIMARY KEY(server_id, key));",
         )?;
-        let db = Db { conn: Mutex::new(conn) };
-        db.migrate_search_archive();
-        Ok(db)
-    }
-
-    /// Before the search archive existed, decrypted texts were only kept with the cached newest
-    /// posts: copy those into it once, for the account the server entry belongs to (skipped when
-    /// that isn't known).
-    fn migrate_search_archive(&self) {
-        const KEY: &str = "search_archive.migrated";
-        if self.setting(KEY).is_some() {
-            return;
-        }
-        let keep = self.setting("e2ee.keep_history").map(|v| v != "0" && v != "false").unwrap_or(true);
-        let rows: Vec<(String, String, Post, Revealed)> = if !keep {
-            Vec::new()
-        } else {
-            let conn = self.conn();
-            let Ok(mut st) = conn.prepare(
-                "SELECT p.server_id, s.user_id, p.json, p.revealed_json FROM posts p JOIN servers s ON s.id = p.server_id
-                 WHERE p.revealed_json IS NOT NULL AND s.user_id != ''",
-            ) else {
-                return;
-            };
-            let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))
-            else {
-                return;
-            };
-            rows.flatten()
-                .filter_map(|(server, owner, json, rev): (String, String, String, String)| {
-                    Some((server, owner, serde_json::from_str::<Post>(&json).ok()?, serde_json::from_str::<Revealed>(&rev).ok()?))
-                })
-                .collect()
-        };
-        let mut by_account: HashMap<(String, String), Vec<(Post, Revealed)>> = HashMap::new();
-        for (server, owner, post, revealed) in rows {
-            if post.is_encrypted() {
-                by_account.entry((server, owner)).or_default().push((post, revealed));
-            }
-        }
-        for ((server, owner), list) in by_account {
-            if let Err(e) = self.archive_upsert(&server, &owner, &list) {
-                log::warn!("search archive migration: {e}");
-                return;
-            }
-        }
-        let _ = self.set_setting(KEY, Some("1"));
+        Ok(Db { conn: Mutex::new(conn) })
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -570,35 +522,16 @@ impl Db {
         Ok(())
     }
 
-    /// Drops archived posts in a stretch the server sent completely (`window`) that aren't in it:
-    /// deleted while the app wasn't listening.
-    pub fn archive_reconcile(&self, server_id: &str, window: &ArchiveWindow) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let stale: Vec<String> = {
-            let (sql, scope) = match &window.root_id {
-                Some(root) => ("SELECT DISTINCT id, root_id FROM search_archive WHERE server_id = ?1 AND root_id = ?2 AND create_at BETWEEN ?3 AND ?4", root.as_str()),
-                None => (
-                    "SELECT DISTINCT id, root_id FROM search_archive WHERE server_id = ?1 AND channel_id = ?2 AND create_at BETWEEN ?3 AND ?4",
-                    window.channel_id.as_str(),
-                ),
-            };
-            let mut st = tx.prepare(sql)?;
-            let rows = st.query_map(params![server_id, scope, window.from, window.to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let keep: std::collections::HashSet<&str> = window.keep.iter().map(|s| s.as_str()).collect();
-            rows.flatten()
-                .filter(|(id, root)| !(window.roots_only && !root.is_empty()) && !keep.contains(id.as_str()))
-                .map(|(id, _)| id)
-                .collect()
-        };
-        {
-            let mut del = tx.prepare("DELETE FROM search_archive WHERE server_id = ?1 AND (id = ?2 OR root_id = ?2)")?;
-            for id in &stale {
-                del.execute(params![server_id, id])?;
-            }
-        }
-        tx.commit()?;
-        Ok(stale.len())
+    /// `owner`'s archived posts of a stretch of a channel (thread replies aside).
+    pub fn archive_ids(&self, server_id: &str, owner: &str, channel_id: &str, from: i64, to: i64) -> Result<Vec<Id>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id FROM search_archive
+             WHERE server_id = ?1 AND owner = ?2 AND channel_id = ?3 AND create_at BETWEEN ?4 AND ?5 AND root_id = ''
+             ORDER BY create_at DESC LIMIT 500",
+        )?;
+        let rows = st.query_map(params![server_id, owner, channel_id, from, to], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Forgets `owner`'s archived posts of a channel (left it, or it was deleted).
@@ -633,7 +566,7 @@ impl Db {
             sql.push_str(" AND instr(text, ?) = 0");
             args.push(word.clone().into());
         }
-        for (col, list) in [("channel_id", q.channels), ("user_id", q.users)] {
+        for (col, list) in [("channel_id", &q.channels), ("user_id", &q.users)] {
             if let Some(list) = list {
                 if list.is_empty() {
                     return Ok(Vec::new());
@@ -762,7 +695,7 @@ mod tests {
     }
 
     fn search(db: &Db, server: &str, phrase: &str, channels: Option<&[Id]>, users: Option<&[Id]>, limit: usize) -> Result<Vec<(Post, Revealed)>> {
-        db.archive_search(server, "me", &ArchiveQuery { phrase, channels, users, limit, ..Default::default() })
+        db.archive_search(server, "me", &ArchiveQuery { phrase: phrase.into(), channels: channels.map(|c| c.to_vec()), users: users.map(|u| u.to_vec()), limit, ..Default::default() })
     }
 
     fn ids(found: Vec<(Post, Revealed)>) -> Vec<String> {
@@ -850,57 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn decrypted_cached_posts_are_moved_into_the_archive_once() {
-        let dir = std::env::temp_dir().join(format!("rm-archive-{}-{}", std::process::id(), now_ms()));
-        let path = dir.join("db.sqlite");
-        {
-            let db = Db::open(&path).unwrap();
-            db.upsert_server(&ServerInfo { id: "s1".into(), url: "http://x".into(), user_id: "me".into(), ..Default::default() }).unwrap();
-            db.save_posts("s1", "dm", &[(enc("old", "dm", "u2", "", 10), Some(text("from before the archive")))], true).unwrap();
-            // A plain post is never archived.
-            db.save_posts("s1", "c1", &[(Post { id: "plain".into(), channel_id: "c1".into(), ..Default::default() }, Some(text("plain words")))], true).unwrap();
-            // As a database from before the archive: not migrated yet.
-            db.set_setting("search_archive.migrated", None).unwrap();
-            db.conn().execute("DELETE FROM search_archive", []).unwrap();
-        }
-        let db = Db::open(&path).unwrap();
-        assert_eq!(ids(search(&db, "s1", "before the archive", None, None, 10).unwrap()), vec!["old"]);
-        assert!(search(&db, "s1", "plain", None, None, 10).unwrap().is_empty());
-        drop(db);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn archive_drops_posts_the_server_no_longer_has() {
-        let db = Db::open_in_memory().unwrap();
-        db.archive_upsert(
-            "s1",
-            "me",
-            &[
-                (enc("a", "dm", "u2", "", 10), text("kept")),
-                (enc("b", "dm", "u2", "", 20), text("deleted while closed")),
-                (enc("b1", "dm", "me", "b", 25), text("reply to the deleted one")),
-                (enc("r", "dm", "me", "a", 30), text("a reply not in a collapsed page")),
-                (enc("c", "dm", "u2", "", 50), text("outside the page")),
-            ],
-        )
-        .unwrap();
-        // A collapsed-threads page from 10 to 30 with only `a`: `b` (and its reply) were deleted;
-        // the reply `r` isn't part of such a page and stays; `c` is outside the stretch.
-        let w = ArchiveWindow { channel_id: "dm".into(), root_id: None, roots_only: true, from: 10, to: 30, keep: vec!["a".into()] };
-        assert_eq!(db.archive_reconcile("s1", &w).unwrap(), 1);
-        let mut left = ids(search(&db, "s1", "", None, None, 10).unwrap());
-        left.sort();
-        assert_eq!(left, vec!["a", "c", "r"]);
-        // A loaded thread of `a` without `r`: the reply was deleted.
-        let w = ArchiveWindow { channel_id: "dm".into(), root_id: Some("a".into()), roots_only: false, from: 30, to: 30, keep: vec![] };
-        assert_eq!(db.archive_reconcile("s1", &w).unwrap(), 1);
-        let mut left = ids(search(&db, "s1", "", None, None, 10).unwrap());
-        left.sort();
-        assert_eq!(left, vec!["a", "c"]);
-    }
-
-    #[test]
     fn archive_rows_belong_to_one_account() {
         let db = Db::open_in_memory().unwrap();
         db.archive_upsert("s1", "me", &[(enc("a", "dm", "u2", "", 10), text("mine"))]).unwrap();
@@ -922,7 +804,7 @@ mod tests {
         rows.push((enc("other", "c1", "u2", "", 20), text("ok elsewhere")));
         db.archive_upsert("s1", "me", &rows).unwrap();
         let q = |from: Option<i64>, to: Option<i64>, exclude: &[String], channels: Option<&[Id]>| {
-            ids(db.archive_search("s1", "me", &ArchiveQuery { phrase: "ok", exclude, channels, from, to, limit: 5, ..Default::default() }).unwrap())
+            ids(db.archive_search("s1", "me", &ArchiveQuery { phrase: "ok".into(), exclude: exclude.to_vec(), channels: channels.map(|c| c.to_vec()), from, to, limit: 5, ..Default::default() }).unwrap())
         };
         // Older than the newest matches, excluded words, another channel: all found despite the limit.
         assert_eq!(q(None, Some(100), &[], None), vec!["other", "old"]);

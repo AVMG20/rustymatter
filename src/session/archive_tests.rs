@@ -150,19 +150,6 @@ fn edits_replace_the_text_and_unreadable_ones_remove_it(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn an_edit_to_plain_text_of_a_message_that_is_not_loaded(cx: &mut TestAppContext) {
-    let mut r = Run::new(cx);
-    r.page(&[enc("a", 10, "old")], Page::Latest, 60);
-    assert_eq!(r.written(), ["a=old"]);
-    r.s.update(r.cx, |s, _| {
-        s.state.posts.clear();
-        s.state.timelines.clear();
-    });
-    r.apply(|st| st.apply_edited(Post { update_at: 50, edit_at: 50, props: Default::default(), message: "plain".into(), ..enc("a", 10, "") }));
-    assert!(r.written().is_empty());
-}
-
-#[gpui::test]
 fn an_unreadable_edit_before_the_write_stores_nothing(cx: &mut TestAppContext) {
     let mut r = Run::new(cx);
     r.page(&[enc("a", 10, "old")], Page::Latest, 60);
@@ -239,17 +226,6 @@ fn leaving_forgets_and_stores_nothing_more(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn deleted_while_disconnected(cx: &mut TestAppContext) {
-    let mut r = Run::new(cx);
-    r.page(&[enc("a", 10, "a"), enc("b", 20, "b")], Page::Latest, 60);
-    assert_eq!(r.written(), ["a=a", "b=b"]);
-    r.s.update(r.cx, |s, _| s.state.unconfirm_posts());
-    r.page(&[enc("a", 10, "a")], Page::Latest, 60);
-    assert_eq!(r.written(), ["a=a"]);
-    r.s.update(r.cx, |s, _| assert!(s.state.post("b").is_none()));
-}
-
-#[gpui::test]
 fn a_deleted_message_does_not_return_from_the_cached_page(cx: &mut TestAppContext) {
     let mut r = Run::new(cx);
     // Cached and restored, but deleted meanwhile (its archive row is gone).
@@ -287,7 +263,7 @@ fn found_messages_let_the_cipher_learn_their_attachments(cx: &mut TestAppContext
     let c2 = cipher.clone();
     let task = r.s.update(r.cx, |s, cx| {
         s.cipher = Some(c2);
-        s.search_archive(ArchiveLookup { phrase: "see".into(), ..Default::default() }, cx)
+        s.search_archive(ArchiveQuery { phrase: "see".into(), limit: 10, ..Default::default() }, cx)
     });
     r.wait(1000);
     // The server can't be reached: both are found all the same.
@@ -297,4 +273,18 @@ fn found_messages_let_the_cipher_learn_their_attachments(cx: &mut TestAppContext
     assert_eq!(*cipher.seen.lock().unwrap(), ["a"]);
     // Not dropped from the archive for being unreachable.
     assert_eq!(r.written().len(), 2);
+}
+
+#[gpui::test]
+fn cached_messages_are_stored_once_a_catch_up_confirms_them(cx: &mut TestAppContext) {
+    let mut r = Run::new(cx);
+    let text = |t: &str| Some(Revealed::Text { text: t.into(), files: vec![], verified: Trust::Trusted });
+    r.s.update(r.cx, |s, _| {
+        engine::restore_timeline(&mut s.state, "d1", vec![(enc("a", 10, "a"), text("a")), (enc("b", 20, "b"), text("b"))]);
+    });
+    assert!(r.written().is_empty());
+    // `b` was deleted meanwhile; nothing else changed.
+    r.page(&[Post { delete_at: 30, update_at: 30, ..enc("b", 20, "b") }], Page::Since, 60);
+    r.s.update(r.cx, |s, cx| s.timeline_confirmed("d1", cx));
+    assert_eq!(r.written(), ["a=a"]);
 }
