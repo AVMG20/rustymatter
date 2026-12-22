@@ -78,6 +78,13 @@ fn main() {
             // Theme "System": follow the OS switching between light and dark.
             window.observe_window_appearance(|_, cx| theme::apply(settings::settings(cx).theme, cx)).detach();
             let view = cx.new(|cx| app::Shell::new(window, cx));
+            // The red button hides the app like ⌘W: a closed window has nothing to come back to from
+            // the dock icon or a notification, and would lose what was open.
+            #[cfg(target_os = "macos")]
+            window.on_window_should_close(cx, |_, cx| {
+                cx.hide();
+                false
+            });
             // Clicking a notification banner opens that post in this window.
             let (shell, handle) = (view.downgrade(), window.window_handle());
             notify::set_open_handler(
@@ -105,7 +112,7 @@ fn main() {
         if std::env::var_os("RUSTYMATTER_DEMO").is_some() {
             demo::open_demo_window(cx);
         }
-        // macOS apps live on without windows (dock icon); elsewhere closing the last window quits.
+        // macOS apps live on with the window hidden (dock icon); elsewhere closing the last window quits.
         if !cfg!(target_os = "macos") {
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
