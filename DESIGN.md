@@ -396,7 +396,7 @@ searchable server-side; note this in the empty state of a DM search (local decry
   `system_*` types): compact muted single line with small icon, combined ("A, B and 3 others joined").
 - **Markdown** (crate `rustymatter-markdown`): bold/italic/strike, inline code, fenced code with syntax
   highlighting (tree-sitter via gpui-component highlighter; header strip with language + Copy button;
-  horizontal scroll, max height 400 px with expand), block quotes (2 px bar), ordered/unordered/task
+  long lines wrap, max height 400 px with expand), block quotes (2 px bar), ordered/unordered/task
   lists, tables (hairline grid, horizontally scrollable), headings (sized down: 18/16/15), rules, links
   (tooltip = URL, ⌘-click not required; right-click copy), autolinks, `@mentions` (pill; me/`@channel`/
   `@all`/`@here` highlighted stronger; click → profile popover), `~channel` links (click → open),

@@ -20,6 +20,8 @@ use rustymatter_store::ServerState;
 const CACHE_CAP: usize = 2000;
 const MAX_HIGHLIGHT_BYTES: usize = 24_000;
 const CODE_COLLAPSED_LINES: usize = 20;
+/// Characters per row assumed by [`wrapped_rows`].
+const CODE_WRAP_COLUMNS: usize = 160;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkTarget {
@@ -759,6 +761,11 @@ fn code_key(id: &str, n: u64) -> u64 {
     text_hash(id).wrapping_mul(31).wrapping_add(n)
 }
 
+/// Rows `code` takes once its long lines wrap, estimated for a wide pane (no layout pass).
+fn wrapped_rows(code: &str) -> usize {
+    code.lines().map(|line| line.chars().count().div_ceil(CODE_WRAP_COLUMNS).max(1)).sum()
+}
+
 fn render_code(
     lang: &SharedString,
     code: &SharedString,
@@ -770,7 +777,7 @@ fn render_code(
 ) -> AnyElement {
     let n = counter.next();
     let key = code_key(&r.id, n);
-    let collapsible = lines > CODE_COLLAPSED_LINES;
+    let collapsible = lines > CODE_COLLAPSED_LINES || wrapped_rows(code) > CODE_COLLAPSED_LINES;
     let expanded = collapsible && cx.default_global::<MdCache>().expanded.contains(&key);
     let mono = cx.theme().mono_font_family.clone();
     let line_h = metrics::MONO_FONT + 6.;
@@ -824,7 +831,6 @@ fn render_code(
             div()
                 .id(ElementId::Name(format!("{}-cs{}", r.id, n).into()))
                 .w_full()
-                .overflow_x_scroll()
                 .when(collapsible && !expanded, |this| this.max_h(px(line_h * CODE_COLLAPSED_LINES as f32 + 8.)).overflow_y_hidden())
                 .child(
                     div()
@@ -833,14 +839,20 @@ fn render_code(
                         .font_family(mono)
                         .text_size(px(metrics::MONO_FONT))
                         .line_height(px(line_h))
-                        .whitespace_nowrap()
+                        .whitespace_normal()
                         .text_color(color(palette::TEXT))
                         .child(body),
                 ),
         )
         .when(collapsible, |this| {
             let label: SharedString =
-                if expanded { "Show less".into() } else { format!("Show all {lines} lines").into() };
+                if expanded {
+                    "Show less".into()
+                } else if lines > CODE_COLLAPSED_LINES {
+                    format!("Show all {lines} lines").into()
+                } else {
+                    "Show all".into()
+                };
             this.child(
                 div()
                     .id(ElementId::Name(format!("{}-cx{}", r.id, n).into()))
@@ -926,7 +938,14 @@ fn render_table(
 
 #[cfg(test)]
 mod tests {
-    use super::{Flat, LinkTarget, Style, collapse_ws, truncate_chars};
+    use super::{Flat, LinkTarget, Style, collapse_ws, truncate_chars, wrapped_rows};
+
+    #[test]
+    fn counts_wrapped_code_rows() {
+        assert_eq!(wrapped_rows("a\n\nb"), 3);
+        assert_eq!(wrapped_rows(&"x".repeat(160)), 1);
+        assert_eq!(wrapped_rows(&format!("{}\nb", "x".repeat(161))), 3);
+    }
 
     #[test]
     fn collapses_whitespace_and_truncates() {
