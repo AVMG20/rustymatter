@@ -1115,7 +1115,8 @@ mod tests {
     fn settings_round_trip_through_key_values() {
         let custom = AppSettings {
             notify: NotifyMode::Off,
-            sound: "Ping".into(),
+            // Each platform has its own sounds; the first is the default.
+            sound: crate::notify::SOUNDS[1].0.into(),
             hide_content: true,
             font_size: 16,
             animate_gifs: GifMode::Hover,
