@@ -2,6 +2,20 @@
 # Builds a release binary and wraps it in Rustymatter.app. `--install` copies it to /Applications.
 set -e
 cd "$(dirname "$0")"
+# A fresh rustup install only puts cargo on PATH in new shells.
+command -v cargo >/dev/null 2>&1 || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"; }
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo not found: building Rustymatter needs the Rust toolchain." >&2
+  echo "Install it with:" >&2
+  echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
+  echo "then run ./bundle.sh again. Or grab a ready-made build:" >&2
+  echo "  https://github.com/AVMG20/rustymatter/releases" >&2
+  exit 1
+fi
+if ! xcode-select -p >/dev/null 2>&1; then
+  echo "Xcode command line tools not found. Install them with: xcode-select --install" >&2
+  exit 1
+fi
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cargo build --release
 APP=target/Rustymatter.app
