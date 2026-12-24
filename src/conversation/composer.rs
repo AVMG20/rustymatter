@@ -122,6 +122,12 @@ pub struct Composer {
     files_scroll: ScrollHandle,
     ac: Option<AcState>,
     ac_dismissed_at: Option<usize>,
+    /// Last seen selection of the field; the formatting popup shows while it isn't empty.
+    selection: std::ops::Range<usize>,
+    /// A mouse press in the field is still held: the popup waits until the selection is done.
+    selecting: bool,
+    /// Escape closed the formatting popup for the current selection.
+    format_dismissed: bool,
     draft_task: Option<Task<()>>,
     queued_send: bool,
     sending: bool,
@@ -167,6 +173,15 @@ impl Composer {
         }
         let subs = vec![
             cx.subscribe_in(&input, window, Self::input_event),
+            // Selection changes have no event of their own.
+            cx.observe(&input, |this: &mut Self, input, cx| {
+                let selection = input.read(cx).selected_range();
+                if selection != this.selection {
+                    this.selection = selection;
+                    this.format_dismissed = false;
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&session, Self::session_event),
         ];
         let mut this = Self {
@@ -182,6 +197,9 @@ impl Composer {
             files_scroll: ScrollHandle::new(),
             ac: None,
             ac_dismissed_at: None,
+            selection: 0..0,
+            selecting: false,
+            format_dismissed: false,
             draft_task: None,
             queued_send: false,
             sending: false,
@@ -1028,9 +1046,14 @@ impl Composer {
         cx.propagate();
     }
 
-    fn on_escape(&mut self, _: &ComposerEscape, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_escape(&mut self, _: &ComposerEscape, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ac) = self.ac.take() {
             self.ac_dismissed_at = Some(ac.token.range.start);
+            cx.notify();
+            return;
+        }
+        if self.format_popup_open(window, cx) {
+            self.format_dismissed = true;
             cx.notify();
             return;
         }
@@ -1085,6 +1108,24 @@ impl Composer {
             s.replace_all(new, window, cx);
             s.set_selected_range(sel, cx);
         });
+        // The popup is placed from the last text layout: place it again once the new text has one.
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
+    }
+
+    fn format_popup_open(&self, window: &Window, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        !self.selecting
+            && !self.format_dismissed
+            && self.ac.is_none()
+            && !input.selected_text().to_string().trim().is_empty()
+            && input.focus_handle(cx).is_focused(window)
+    }
+
+    fn end_selecting(&mut self, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.selecting = false;
+            cx.notify();
+        }
     }
 
     fn format_list(&mut self, ordered: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1606,6 +1647,72 @@ impl Composer {
         Some(div().absolute().left(px(16.)).right(px(16.)).bottom(relative(1.)).pb(px(4.)).child(list).into_any_element())
     }
 
+    /// Formatting buttons above the selected text.
+    fn render_format_popup(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.format_popup_open(window, cx) {
+            return None;
+        }
+        let input = self.input.read(cx);
+        let start = input.selected_range().start;
+        let field = input.input_bounds();
+        // The start of a long selection can be scrolled out of the field: use the field's top then.
+        let at = input
+            .range_to_bounds(&(start..start))
+            .map(|b| b.origin)
+            .filter(|p| p.y >= field.top())
+            .unwrap_or(field.origin);
+        // Keep the opening fence, with the language of the block, readable.
+        let text = input.value();
+        let below_fence = text[..start].strip_suffix('\n').is_some_and(|t| t.rsplit('\n').next().is_some_and(|l| l.starts_with("```")));
+        let at = if below_fence { point(at.x, (at.y - px(metrics::MESSAGE_LINE)).max(field.top())) } else { at };
+        // Inline code can't span lines, so "Code" makes a block of a multi-line selection.
+        let multiline = input.selected_text().to_string().trim().contains('\n');
+        let code = if multiline { (Wrap::CodeBlock, "cmd-alt-c") } else { (Wrap::Code, "cmd-e") };
+        let button = |id: &'static str, ic: Ic, tip: &'static str, keys: &str, wrap: Wrap| {
+            ui::icon_button_keys(id, ic, tip, keys)
+                .size(px(28.))
+                // On press, and without passing it on, so the field keeps its focus and selection.
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.format(wrap, window, cx);
+                }))
+        };
+        let divider = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(color(palette::BORDER));
+        let bar = div()
+            .id("format-popup")
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(color(palette::BORDER))
+            .bg(color(palette::POPOVER))
+            .shadow_md()
+            .child(button("format-bold", Ic::Bold, "Bold", "cmd-b", Wrap::Bold))
+            .child(button("format-italic", Ic::Italic, "Italic", "cmd-i", Wrap::Italic))
+            .child(button("format-strike", Ic::Strike, "Strikethrough", "cmd-shift-x", Wrap::Strike))
+            .child(divider())
+            .child(button("format-code", Ic::Code, "Code", code.1, code.0))
+            .child(button("format-code-block", Ic::Braces, "Code block", "cmd-alt-c", Wrap::CodeBlock))
+            .child(divider())
+            .child(button("format-link", Ic::Link, "Link", "cmd-shift-k", Wrap::Link))
+            .child(button("format-quote", Ic::Quote, "Quote", "cmd-shift-9", Wrap::Quote));
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .position(at - point(px(4.), px(6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(bar),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
     fn round_button(id: &'static str, ic: Ic) -> Stateful<Div> {
         div()
             .id(id)
@@ -1938,6 +2045,14 @@ impl Render for Composer {
                     .flex()
                     .items_center()
                     .pl(px(if edit { 4. } else { L::TEXT_INSET }))
+                    .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        if event.button == MouseButton::Left {
+                            this.selecting = true;
+                            cx.notify();
+                        }
+                    }))
+                    .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.end_selecting(cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_selecting(cx)))
                     .child(div().w_full().child(textarea)),
             )
             .child(
@@ -2071,13 +2186,15 @@ impl Render for Composer {
                         .child(div().id("edit-save").text_color(color(palette::LINK)).cursor_pointer().child("save").on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
                         .children(counter),
                 )
-                .children(self.render_autocomplete(cx));
+                .children(self.render_autocomplete(cx))
+                .children(self.render_format_popup(window, cx));
         }
 
         root.px(px(L::COMPOSER_PAD_X))
             .child(container)
             .when_some(counter, |this, counter| this.child(div().absolute().right(px(L::COMPOSER_PAD_X + 10.)).top(px(-16.)).child(counter)))
             .children(self.render_autocomplete(cx))
+            .children(self.render_format_popup(window, cx))
     }
 }
 

@@ -236,13 +236,17 @@ fn code_block(text: &str, sel: Range<usize>) -> (String, Range<usize>) {
         return (out, open..open + block.len());
     }
 
-    let mut out = String::with_capacity(text.len() + 8);
+    // Tag the block with its language when that is clear, so every client highlights it.
+    let lang = crate::detect::detect(block).unwrap_or("");
+    let mut out = String::with_capacity(text.len() + 8 + lang.len());
     out.push_str(&text[..span.start]);
-    out.push_str("```\n");
+    out.push_str("```");
+    out.push_str(lang);
+    out.push('\n');
     out.push_str(block);
     out.push_str("\n```");
     out.push_str(&text[span.end..]);
-    let start = span.start + 4;
+    let start = span.start + 4 + lang.len();
     (out, start..start + block.len())
 }
 
@@ -372,6 +376,12 @@ mod tests {
         assert_eq!(
             round_trip("", 0..0, Wrap::CodeBlock),
             ("```\n\n```".into(), 4..4)
+        );
+        // A recognised language becomes the tag, and goes away with the block.
+        let php = "<?php\necho 'hoi';\n?>";
+        assert_eq!(
+            round_trip(php, 0..php.len(), Wrap::CodeBlock),
+            (format!("```php\n{php}\n```"), 7..7 + php.len())
         );
         // Partial line selection covers the whole line.
         assert_eq!(
