@@ -449,6 +449,10 @@ searchable server-side; note this in the empty state of a DM search (local decry
 - Markdown shortcuts: ⌘B bold, ⌘I italic, ⌘⇧X strike, ⌘E inline code, ⌘⌥C code block, ⌘⇧K link
   (wraps selection, pastes URL over selection → link), ⌘⇧9 quote, ⌘⇧7/8 lists; list continuation on ↵,
   Tab/⇧Tab indent in lists and code; typing ``` + ↵ opens a fence.
+- **Formatting popup** above selected text (after the mouse is released, or with a keyboard selection):
+  bold, italic, strike, code, code block, link, quote. Code turns a multi-line selection into a block.
+  A new block gets a language tag when the code is recognised (`crates/markdown/src/detect.rs`).
+  The selection stays, so a second click undoes it; Esc closes the popup.
 - **Autocomplete** popup above the caret, ↑/↓/Tab/↵/Esc: `@` users (channel members first, then others
   with "not in channel" hint, plus `@channel`, `@all`, `@here`; shows avatar, name, username, status),
   `~` channels, `:` emoji after 2 chars (system + custom, recents first), `/` at start → slash commands

@@ -8,6 +8,7 @@
 //! * only `~~text~~` strikes through (a single `~` is literal, it starts channel links);
 //! * HTML is never interpreted: it comes out as text.
 
+mod detect;
 pub mod emoji;
 pub mod highlight;
 mod inline;
