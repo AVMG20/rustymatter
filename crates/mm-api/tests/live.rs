@@ -235,7 +235,7 @@ fn websocket_events_from_second_user() {
 
     let socket = mm_api::ws::connect(URL, token, || {}).unwrap();
     let rx = socket.events();
-    assert!(wait_for(&rx, 10, |e| matches!(e, SocketEvent::Connected { resumed: false })), "connect");
+    assert!(wait_for(&rx, 10, |e| matches!(e, SocketEvent::Connected { resumed: false, .. })), "connect");
 
     bruno.publish_typing(&dm.id, "").unwrap();
     assert!(wait_for(&rx, 5, |e| matches!(e, SocketEvent::Event(WsEvent::Typing { user_id, channel_id, .. }) if *user_id == bruno_user.id && *channel_id == dm.id)), "typing");

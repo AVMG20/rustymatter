@@ -6,6 +6,7 @@ mod actions;
 mod app;
 mod app_views;
 mod assets;
+mod calls;
 mod conversation;
 mod demo;
 mod devdrive;
@@ -53,6 +54,7 @@ fn main() {
         conversation::init(cx);
         session::init(cx);
         settings::init(cx);
+        calls::init(cx);
         notify::init(cx);
         e2ee::init(cx);
         app::init(cx);

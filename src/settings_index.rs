@@ -68,6 +68,9 @@ pub static INDEX: &[Entry] = &[
         ["dock", "taskbar", "flash", "attention", "jump", "icon"],
         "notifications.bounce"
     ),
+    // ---- Calls
+    entry!(Calls, "Voice calls", "Microphone", "The microphone voice calls use", ["audio", "input", "device", "headset", "call", "voice"], "calls.input"),
+    entry!(Calls, "Voice calls", "Speakers", "Where voice calls and the ringtone play", ["audio", "output", "device", "headphones", "headset", "call", "voice", "ring"], "calls.output"),
     // ---- Encryption
     entry!(Encryption, "Encryption", if MAC { "Encryption on this Mac" } else { "Encryption on this computer" }, "End-to-end encryption for direct and group messages", ["e2ee", "end-to-end", "encrypt", "security", "privacy", "lock", "enable"], "encryption.enabled"),
     entry!(Encryption, "Encryption", "Set up encryption", "Create keys, or get them from your other device", ["setup", "keys", "new device", "transfer", "request keys"], "encryption.setup"),

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/crypto", "crates/markdown", "crates/mm-api", "crates/store"]
+members = [".", "crates/calls", "crates/crypto", "crates/markdown", "crates/mm-api", "crates/store"]
 exclude = ["vendor/gpui_platform_apple"]
 resolver = "2"
 
@@ -22,6 +22,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rustymatter-calls = { path = "crates/calls" }
 rustymatter-crypto = { path = "crates/crypto" }
 rustymatter-markdown = { path = "crates/markdown" }
 mm-api = { path = "crates/mm-api" }

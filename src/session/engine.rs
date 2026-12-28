@@ -513,7 +513,7 @@ impl Session {
 
     fn on_socket(&mut self, ev: SocketEvent, cx: &mut Cx) {
         match ev {
-            SocketEvent::Connected { resumed } => {
+            SocketEvent::Connected { resumed, .. } => {
                 let gap = self.rt.disconnected_at.take();
                 self.state.connection = Connection::Online;
                 cx.emit(SessionEvent::Connection);
@@ -544,6 +544,7 @@ impl Session {
                 cx.notify();
             }
             SocketEvent::AuthFailed => self.session_expired(cx),
+            SocketEvent::Event(mm_api::models::WsEvent::Call(ev)) => cx.emit(SessionEvent::Call(ev)),
             SocketEvent::Event(ev) => {
                 let typing = matches!(ev, mm_api::models::WsEvent::Typing { .. });
                 let follow_up = self.ws_follow_up(&ev);
@@ -607,6 +608,7 @@ impl Session {
                 }
                 // Invalidate avatars whose pictures changed while we were away.
                 self.apply(changes, cx);
+                cx.emit(SessionEvent::Synced);
                 if self.state.server.config.allow_synced_drafts() {
                     self.fetch_server_drafts(cx);
                 }

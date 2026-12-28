@@ -237,7 +237,11 @@ impl Client {
         format!("{ws}/api/v4/websocket")
     }
 
+    /// REST path → URL. Paths under `/plugins/` are served by a plugin, outside the API root.
     fn url(&self, path: &str) -> String {
+        if path.starts_with("/plugins/") {
+            return format!("{}{}", self.inner.base_url, path);
+        }
         format!("{}/api/v4{}", self.inner.base_url, path)
     }
 
@@ -333,6 +337,14 @@ impl Client {
     /// Request whose answer body is ignored (`{"status":"OK"}` or empty).
     fn ok(&self, method: &str, path: &str, body: Option<&Value>) -> ApiResult<()> {
         self.exec(method, path, body).map(|_| ())
+    }
+
+    pub(crate) fn plugin_json<T: DeserializeOwned>(&self, method: &str, path: &str) -> ApiResult<T> {
+        self.json(method, &format!("/plugins/com.mattermost.calls{path}"), None)
+    }
+
+    pub(crate) fn plugin_ok(&self, method: &str, path: &str) -> ApiResult<()> {
+        self.ok(method, &format!("/plugins/com.mattermost.calls{path}"), None)
     }
 
     fn bytes(&self, path: &str) -> ApiResult<Vec<u8>> {

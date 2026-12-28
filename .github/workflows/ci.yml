@@ -40,7 +40,7 @@ jobs:
       - name: Test app
         run: cargo test --locked --bin rustymatter
       - name: Test crates
-        run: cargo test --locked -p rustymatter-crypto -p rustymatter-markdown -p mm-api -p rustymatter-store
+        run: cargo test --locked -p rustymatter-crypto -p rustymatter-markdown -p mm-api -p rustymatter-store -p rustymatter-calls
 
       - name: Release build
         run: cargo build --locked --release

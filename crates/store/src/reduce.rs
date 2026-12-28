@@ -1227,7 +1227,8 @@ impl ServerState {
     /// Reduces one WebSocket event. `now` drives typing expiry.
     pub fn apply_ws(&mut self, ev: WsEvent, now: i64) -> Vec<Change> {
         match ev {
-            WsEvent::Hello { .. } => Vec::new(),
+            // Calls are kept outside `ServerState` (`src/calls` in the app).
+            WsEvent::Hello { .. } | WsEvent::Call(_) => Vec::new(),
             WsEvent::Posted { post, mentions, .. } => {
                 let viewing = self.reads_live(&post.channel_id);
                 self.apply_posted(post, &mentions, viewing)

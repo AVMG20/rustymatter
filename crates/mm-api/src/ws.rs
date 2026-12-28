@@ -24,8 +24,8 @@ use tungstenite::{Connector, Message, WebSocket};
 #[derive(Debug, Clone, PartialEq)]
 pub enum SocketEvent {
     /// Authenticated and receiving events. `resumed` = the server replayed everything we missed,
-    /// so no catch-up sync is needed.
-    Connected { resumed: bool },
+    /// so no catch-up sync is needed. `connection_id` is the server's id for this connection.
+    Connected { resumed: bool, connection_id: String },
     /// The connection dropped or could not be established. `retry_in` = time until the next attempt.
     Disconnected { reason: String, retry_in: Option<Duration>, attempt: u32 },
     /// The token was rejected. The thread waits for `retry_now` (with a new handle after re-login).
@@ -33,8 +33,18 @@ pub enum SocketEvent {
     Event(WsEvent),
 }
 
+/// `data` of an action sent with `SocketHandle::send_action`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionData {
+    Json(serde_json::Value),
+    /// Sent as a binary (MessagePack) frame with `data: { "data": <bytes> }`: the server only hands
+    /// bytes to plugins that way.
+    Bytes(Vec<u8>),
+}
+
 enum Cmd {
     Typing { channel_id: String, parent_id: String },
+    Action { action: String, data: ActionData },
     RetryNow,
     Close,
 }
@@ -59,6 +69,10 @@ impl SocketHandle {
     /// Sends the `user_typing` action (dropped silently while disconnected).
     pub fn send_typing(&self, channel_id: &str, parent_id: &str) {
         self.push(Cmd::Typing { channel_id: channel_id.to_string(), parent_id: parent_id.to_string() });
+    }
+    /// Sends any other action, such as a plugin's (dropped while disconnected).
+    pub fn send_action(&self, action: &str, data: ActionData) {
+        self.push(Cmd::Action { action: action.to_string(), data });
     }
     /// Skip the backoff wait; when connected, verify the connection is alive (ping with a short grace).
     pub fn retry_now(&self) {
@@ -215,7 +229,7 @@ impl Worker {
                 match self.cmd.try_recv() {
                     Ok(Cmd::Close) | Err(mpsc::TryRecvError::Disconnected) => return false,
                     Ok(Cmd::RetryNow) => return true,
-                    Ok(Cmd::Typing { .. }) => {}
+                    Ok(Cmd::Typing { .. } | Cmd::Action { .. }) => {}
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
@@ -346,6 +360,18 @@ impl Worker {
                             });
                             action_seq += 1;
                             let _ = ws.write(Message::text(msg.to_string()));
+                        }
+                    }
+                    Ok(Cmd::Action { action, data }) => {
+                        if hello {
+                            let msg = match data {
+                                ActionData::Json(data) => Message::text(
+                                    json!({ "seq": action_seq, "action": action, "data": data }).to_string(),
+                                ),
+                                ActionData::Bytes(bytes) => Message::binary(msgpack_action(&action, action_seq, &bytes)),
+                            };
+                            action_seq += 1;
+                            let _ = ws.write(msg);
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -480,7 +506,7 @@ impl Worker {
                     self.server_seq = seq + 1;
                     *hello = true;
                     self.attempt = 0;
-                    if !self.emit(SocketEvent::Connected { resumed }) {
+                    if !self.emit(SocketEvent::Connected { resumed, connection_id: self.connection_id.clone() }) {
                         return Some(End::Closed);
                     }
                     return None;
@@ -504,9 +530,40 @@ impl Worker {
     }
 }
 
+/// MessagePack for `{ "action": action, "seq": seq, "data": { "data": <bytes> } }`.
+fn msgpack_action(action: &str, seq: i64, bytes: &[u8]) -> Vec<u8> {
+    fn str(out: &mut Vec<u8>, s: &str) {
+        out.push(0xda); // str 16
+        out.extend((s.len() as u16).to_be_bytes());
+        out.extend(s.as_bytes());
+    }
+    let mut out = Vec::with_capacity(bytes.len() + action.len() + 48);
+    out.push(0x83); // map of 3
+    str(&mut out, "action");
+    str(&mut out, action);
+    str(&mut out, "seq");
+    out.push(0xd3); // int 64
+    out.extend(seq.to_be_bytes());
+    str(&mut out, "data");
+    out.push(0x81); // map of 1
+    str(&mut out, "data");
+    out.push(0xc6); // bin 32
+    out.extend((bytes.len() as u32).to_be_bytes());
+    out.extend(bytes);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msgpack_frame() {
+        let mut want = vec![0x83, 0xda, 0, 6];
+        want.extend(b"action\xda\x00\x01a\xda\x00\x03seq\xd3\0\0\0\0\0\0\0\x07\xda\x00\x04data\x81\xda\x00\x04data");
+        want.extend([0xc6, 0, 0, 0, 2, 1, 2]);
+        assert_eq!(msgpack_action("a", 7, &[1, 2]), want);
+    }
 
     #[test]
     fn backoff_schedule() {

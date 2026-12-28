@@ -211,9 +211,9 @@ fn ws_misc_events() {
 
 #[test]
 fn ws_unknown_malformed_and_responses() {
-    let (ev, _) = event(r#"{"event":"custom_com.mattermost.calls_call_start","data":{"x":1},"broadcast":{},"seq":20}"#);
+    let (ev, _) = event(r#"{"event":"custom_playbooks_run_updated","data":{"x":1},"broadcast":{},"seq":20}"#);
     assert!(matches!(&ev, WsEvent::Unknown { event, data } if event.starts_with("custom_") && data["x"] == 1));
-    assert_eq!(ev.name(), "custom_com.mattermost.calls_call_start");
+    assert_eq!(ev.name(), "custom_playbooks_run_updated");
     // A known event with a broken payload degrades to Unknown instead of failing.
     let (ev, _) = event(r#"{"event":"posted","data":{"post":"{not json"},"broadcast":{},"seq":21}"#);
     assert!(matches!(ev, WsEvent::Unknown { .. }));

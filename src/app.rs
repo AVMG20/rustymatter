@@ -5,6 +5,7 @@ use crate::members::{MembersEvent, MembersPanel};
 use crate::profile_card::{ProfileEvent, ProfilePanel};
 use crate::rail::{Rail, RailEvent, ico};
 use crate::session::{Connection, Session, SessionEvent, Sessions};
+use crate::calls::{CallBar, IncomingCalls, OpenCall};
 use crate::sidebar::{ActiveItem, Sidebar, SidebarEvent};
 use crate::switcher::{Mode, Switcher, SwitcherEvent};
 use crate::theme::{color, metrics, palette};
@@ -135,6 +136,9 @@ pub struct Shell {
     focus_handle: FocusHandle,
     rail: Entity<Rail>,
     sidebar: Entity<Sidebar>,
+    /// The call I'm in, and calls that ring.
+    call_bar: Option<Entity<CallBar>>,
+    incoming_calls: Option<Entity<IncomingCalls>>,
     session_ix: usize,
     session: Option<Entity<Session>>,
     team: Option<String>,
@@ -161,16 +165,30 @@ impl Shell {
         cx.set_global(ShellHandle(cx.entity().downgrade()));
         let rail = cx.new(Rail::new);
         let sidebar = cx.new(Sidebar::new);
-        let subs = vec![
+        let calls = crate::calls::calls(cx);
+        let call_bar = calls.clone().map(|c| cx.new(|cx| CallBar::new(c, cx)));
+        let incoming_calls = calls.clone().map(|c| cx.new(|cx| IncomingCalls::new(c, cx)));
+        let mut subs = vec![
             cx.subscribe_in(&rail, window, Self::on_rail),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.observe_global_in::<Sessions>(window, |this, window, cx| this.sync_sessions(window, cx)),
             cx.observe_window_activation(window, |this, window, cx| this.report_viewing(window, cx)),
         ];
+        if let Some(v) = &call_bar {
+            subs.push(cx.subscribe_in(v, window, |this, _, ev: &OpenCall, window, cx| this.open_call(ev, window, cx)));
+        }
+        if let Some(v) = &incoming_calls {
+            subs.push(cx.subscribe_in(v, window, |this, _, ev: &OpenCall, window, cx| this.open_call(ev, window, cx)));
+        }
+        if let Some(c) = &calls {
+            subs.push(cx.observe(c, |_, _, cx| cx.notify()));
+        }
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             rail,
             sidebar,
+            call_bar,
+            incoming_calls,
             session_ix: 0,
             session: None,
             team: None,
@@ -596,6 +614,16 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// Shows the conversation a call is in, maybe on another server.
+    fn open_call(&mut self, ev: &OpenCall, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = Self::sessions(cx).iter().position(|s| *s == ev.session) else { return };
+        self.close_overlay(window, cx);
+        if ix != self.session_ix || self.session.is_none() {
+            self.select_session(ix, None, true, window, cx);
+        }
+        self.open_channel(&ev.channel_id, window, cx);
     }
 
     /// Jumps to a post: opens its channel and scrolls to it.
@@ -1080,7 +1108,12 @@ impl Render for Shell {
             Main::Empty => self.render_empty(),
         };
         let handle = |id: &'static str| div().id(id).absolute().top_0().bottom_0().w(px(6.)).cursor_col_resize().hover(|s| s.bg(color_accent()));
-        let sidebar = (has_session && self.sidebar_visible && !narrow).then(|| {
+        let show_sidebar = has_session && self.sidebar_visible && !narrow;
+        // Without a sidebar the call panel floats: leaving and muting must stay in reach. The same
+        // goes for Settings, which covers the sidebar.
+        let float_call = !show_sidebar || self.overlay.is_some();
+        let in_call = crate::calls::calls(cx).is_some_and(|c| c.read(cx).active().is_some());
+        let sidebar = show_sidebar.then(|| {
             div()
                 .relative()
                 .h_full()
@@ -1088,8 +1121,23 @@ impl Render for Shell {
                 .flex_none()
                 .border_r_1()
                 .border_color(color(palette::BORDER))
-                .child(self.sidebar.clone())
+                .child(v_flex().size_full().child(div().flex_1().min_h_0().w_full().child(self.sidebar.clone())).children(self.call_bar.clone().filter(|_| !float_call)))
                 .child(handle("sidebar-resize").right(px(-3.)).on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| EmptyView)))
+        });
+        let floating_call = self.call_bar.clone().filter(|_| in_call && float_call).map(|bar| {
+            div()
+                .absolute()
+                .left(px(rail_w + 12.))
+                // Clear of the message box.
+                .bottom(px(76.))
+                .w(px(metrics::SIDEBAR_W))
+                .rounded(px(8.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(color(palette::BORDER))
+                .shadow_lg()
+                .occlude()
+                .child(bar)
         });
         let panel = self.panel.as_ref().map(|p| {
             div()
@@ -1144,6 +1192,8 @@ impl Render for Shell {
                 // goes straight back to the chats.
                 el.child(div().absolute().top(px(metrics::TITLEBAR_H)).left(px(rail_w)).right_0().bottom_0().bg(color(palette::BG)).occlude().child(view))
             })
+            .children(floating_call)
+            .children(self.incoming_calls.clone().map(|v| div().absolute().top(px(metrics::TITLEBAR_H + 12.)).right(px(16.)).child(v)))
             .when_some(self.switcher.as_ref().map(|(v, _)| v.clone()), |el, view| {
                 // Like the dialogs, the switcher dims the whole window (title bar and rail too) and
                 // keeps clicks outside it from reaching what is underneath.

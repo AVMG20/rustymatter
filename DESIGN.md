@@ -5,7 +5,7 @@ app (flat, dense, quiet, hairlines), behaves like Discord (server rail, channel 
 replies, hover toolbar). End-to-end encryption for DMs/group DMs in an existing Mattermost E2EE format
 used by other clients (`docs/e2ee-format.md`).
 
-Non-goals for v1: calls, playbooks/boards, plugins' custom post types (render their fallback text),
+Non-goals for v1: video and screen sharing in calls, playbooks/boards, plugins' custom post types (render their fallback text),
 guest/admin consoles, channel/team administration beyond create/join/leave/rename/header/purpose.
 
 ## 1. Goals that shape everything
@@ -32,6 +32,8 @@ guest/admin consoles, channel/team administration beyond create/join/leave/renam
 | `crates/markdown` (`rustymatter-markdown`) | Mattermost markdown → AST, emoji table, plain-text |
 | `src/e2ee/**` | E2EE glue on `Session` (`PostCipher` impl, device publishing, pins), encryption toggle state, Compare-keys dialog, key transfer flow |
 | `crates/mm-api` (`mm-api`) | REST v4 client (blocking, `ureq`), WebSocket thread (`tungstenite`), serde models |
+| `crates/calls` (`rustymatter-calls`) | Voice calls: signaling, WebRTC (`str0m`), Opus, echo cancellation, audio devices. See its `README.md` |
+| `src/calls/**` | `Calls` entity (ongoing calls per server, the call I'm in, ringing), call panel, incoming-call card |
 | `crates/store` (`rustymatter-store`) | `ServerState` (normalized in-memory state + reducers), SQLite cache, drafts, settings, Keychain tokens, image/file disk cache, sidebar/unread computation |
 | `src/session/**`, `src/notify.rs` | `Session` entity (one per server), `Sessions` global, sync engine, optimistic actions, notifications, dock badge, sounds |
 | `src/login.rs`, `src/settings.rs` | Login/add-server view, settings view |
@@ -582,6 +584,19 @@ updated_at)` (users, teams, channels, members, categories, prefs), `posts(server
 create_at, json, revealed_json)` (newest N per channel for instant open + local search of decrypted text),
 `e2ee(server_id, key, json)` (pins, verified, per-channel choice). Images/files:
 `~/Library/Caches/dev.rustymatter.app/{server}/{kind}/{id}` with LRU cap 500 MB.
+
+### 5.15 Voice calls
+With Mattermost's Calls plugin; the protocol is in `crates/calls/README.md`.
+- `Calls` (`src/calls`) is one entity for all servers. Sessions emit `SessionEvent::Call` for the plugin's
+  events and `Synced` after each sync, when the ongoing calls are fetched again.
+- Header: phone button (start), green "Join call · n" while one is going on; hidden where calls aren't
+  possible (no plugin, off for the channel, or no licence for calls outside direct messages).
+- Call panel at the bottom of the sidebar: state, mute, leave, participants with a ring around who is
+  speaking. It floats when the sidebar is hidden or Settings is open.
+- Direct and group messages start with the microphone on, channel calls muted.
+- Incoming calls in direct and group messages show a card and ring for 40 s, if the server has ringing
+  on. Not in Do Not Disturb or for muted conversations; without sound while in another call.
+- The call thread and the devices exist only during a call. The microphone opens at the first unmute.
 
 ## 6. Library notes (read the source — these crates are newer than your training data)
 - Boot: `gpui_platform::application().with_assets(..).run(|cx| { gpui_component::init(cx); … })`,

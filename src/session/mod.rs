@@ -53,6 +53,10 @@ pub enum SessionEvent {
     Upload { draft: DraftKey, client_id: String },
     /// A draft was created / removed.
     Drafts,
+    /// Teams, channels, … were fetched: after connecting and after missed events.
+    Synced,
+    /// Something happened in a voice call (see `crate::calls`).
+    Call(mm_api::calls::CallEvent),
     /// Toast for the UI.
     Notify(Notice),
     AuthExpired,

@@ -34,7 +34,51 @@ impl Header {
         if let Some(registry) = crate::e2ee::registry(cx) {
             subs.push(cx.observe(&registry, |_, _, cx| cx.notify()));
         }
+        if let Some(calls) = crate::calls::calls(cx) {
+            subs.push(cx.observe(&calls, |_, _, cx| cx.notify()));
+        }
         Self { session, channel_id, _subs: subs }
+    }
+}
+
+impl Header {
+    /// Start a call, or join the one that is going on.
+    fn call_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let calls = crate::calls::calls(cx)?;
+        let c = calls.read(cx);
+        let (session, id) = (self.session.clone(), self.channel_id.clone());
+        if c.is_active(&session, &id) {
+            return Some(ui::icon_button("hdr-in-call", ico("phone"), "You're in this call").text_color(color(palette::ONLINE)).into_any_element());
+        }
+        let ongoing = c.call(&session, &id, cx).map(|call| call.sessions.len());
+        if ongoing.is_none() && !c.can_start(&session, &id, cx) {
+            return None;
+        }
+        let join = cx.listener(move |_, _: &ClickEvent, _, cx| {
+            if let Some(calls) = crate::calls::calls(cx) {
+                calls.update(cx, |c, cx| c.join(&session, &id, cx));
+            }
+        });
+        Some(match ongoing {
+            None => ui::icon_button("hdr-call", ico("phone"), "Start a call").on_click(join).into_any_element(),
+            Some(n) => h_flex()
+                .id("hdr-join-call")
+                .flex_none()
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(12.))
+                .cursor_pointer()
+                .bg(color(palette::ONLINE))
+                .text_color(gpui::white())
+                .text_size(px(metrics::SMALL_FONT))
+                .font_weight(FontWeight::SEMIBOLD)
+                .hover(|s| s.opacity(0.85))
+                .child(ico("phone").with_size(px(13.)))
+                .child(format!("Join call · {n}"))
+                .on_click(join)
+                .into_any_element(),
+        })
     }
 }
 
@@ -119,6 +163,7 @@ impl Render for Header {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(HeaderEvent::CompareKeys))),
                 )
             })
+            .children(self.call_button(cx))
             .child(ui::icon_button_keys("hdr-search", ico("search"), "Search this conversation", "cmd-f").on_click(cx.listener(|_, _, _, cx| cx.emit(HeaderEvent::Search))))
             .child(ui::icon_button("hdr-pin", ico("pin"), "Pinned messages").on_click(cx.listener(|_, _, _, cx| cx.emit(HeaderEvent::Pinned))))
             .child(ui::icon_button("hdr-files", ico("paperclip"), "Files").on_click(cx.listener(|_, _, _, cx| cx.emit(HeaderEvent::Files))))

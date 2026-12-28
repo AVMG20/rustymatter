@@ -1,0 +1,24 @@
+[package]
+name = "rustymatter-calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mm-api = { path = "../mm-api" }
+serde_json = { workspace = true }
+log = { workspace = true }
+async-channel = "2"
+flate2 = "1"
+cpal = "0.18"
+# WebRTC (ICE, DTLS, SRTP, SCTP) without I/O of its own; pure Rust crypto so no C toolchain is needed.
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+# Opus in Rust: the C library would need cmake to build.
+opus-rs = "0.1.42"
+# WebRTC's audio processing in Rust: echo cancellation, noise suppression, gain control.
+sonora = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"

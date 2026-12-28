@@ -15,6 +15,7 @@ any Mattermost server through the standard REST API and WebSocket, without a ser
 - Markdown with syntax-highlighted code blocks, images, link previews, an emoji picker with custom emoji, and a Giphy GIF picker.
 - Search for messages and files (`from:`, `in:`, `before:`, `after:`), recent mentions, pinned and saved messages.
 - Custom status, Do Not Disturb with an end time, typing indicators, desktop notifications.
+- Voice calls on servers with Mattermost's [Calls](https://docs.mattermost.com/end-user-guide/collaborate/make-calls.html) plugin: ringing, mute, who is speaking, echo cancellation and noise suppression. No screen sharing or video.
 - Several servers at once. A local SQLite cache shows your messages before the app reconnects and queues messages sent while offline.
 - End-to-end encrypted direct and group messages (see below).
 - Keyboard shortcuts: `⌘K` jumps to a channel, person or setting, `⌘⇧F` searches everywhere. The full list is in Settings.
@@ -49,10 +50,10 @@ Needs the Xcode command line tools (`xcode-select --install`). macOS 13 or later
 ### Linux
 
 <!-- TODO(port): confirm the package list and any desktop-file/icon steps once the Linux port lands. -->
-Needs the development packages for Vulkan, Wayland, X11 (xkbcommon) and fontconfig. On Debian or Ubuntu:
+Needs the development packages for Vulkan, Wayland, X11 (xkbcommon), fontconfig and ALSA. On Debian or Ubuntu:
 
 ```sh
-sudo apt install libvulkan-dev libwayland-dev libxkbcommon-x11-dev libfontconfig-dev
+sudo apt install libvulkan-dev libwayland-dev libxkbcommon-x11-dev libfontconfig-dev libasound2-dev
 cargo build --release
 ./target/release/rustymatter
 ```

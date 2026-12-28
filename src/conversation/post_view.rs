@@ -173,6 +173,7 @@ impl MessagePane {
         let state = &self.session.read(cx).state;
         let entry = state.post(id)?;
         let post = &entry.post;
+        let call = post.kind == mm_api::calls::POST_TYPE;
         let user = state.user(&post.user_id);
         let webhook_name = post.prop_str("override_username").filter(|n| !n.is_empty() && post.from_webhook());
         let name: SharedString = match webhook_name {
@@ -255,7 +256,7 @@ impl MessagePane {
             name,
             is_bot: user.is_some_and(|u| u.is_bot) || post.from_webhook() || post.from_bot(),
             create_at: post.create_at,
-            edit_at: post.edit_at,
+            edit_at: if call { 0 } else { post.edit_at },
             pinned: post.is_pinned,
             saved: state.is_saved(id),
             pending: entry.is_pending(),
@@ -277,7 +278,8 @@ impl MessagePane {
             files: if deleted { Vec::new() } else { files },
             files_view,
             embeds: if deleted { Vec::new() } else if let Some(url) = &sealed_gif { vec![image_embed(url)] } else { post.metadata.embeds.clone() },
-            attachments: post.props.get("attachments").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())).cloned(),
+            // The Calls plugin repeats its text in an attachment, for clients that don't know it.
+            attachments: post.props.get("attachments").filter(|_| !call).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())).cloned(),
             // Encrypted posts are resealed on edit, so only posts this device can read are editable.
             can_edit: state.can_edit(id)
                 && (!post.is_encrypted() || matches!(entry.revealed, Some(crate::session::Revealed::Text { .. }))),

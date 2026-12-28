@@ -43,6 +43,9 @@ pub struct AppSettings {
     pub notify: NotifyMode,
     /// Notification sound: "none", "default" or a sound name from `crate::notify::SOUNDS`.
     pub sound: String,
+    /// Microphone and speakers for calls (`rustymatter_calls::Device::id`); `None` = the system's.
+    pub call_input: Option<String>,
+    pub call_output: Option<String>,
     /// "Encrypted message" / "New message" instead of the text.
     pub hide_content: bool,
     /// Dock badge shows a dot (not a count) when there are only unreads.
@@ -71,6 +74,8 @@ impl Default for AppSettings {
         AppSettings {
             notify: NotifyMode::Mentions,
             sound: "default".into(),
+            call_input: None,
+            call_output: None,
             hide_content: false,
             badge_dot: true,
             bounce_on_mention: false,
@@ -130,6 +135,8 @@ impl AppSettings {
                 Some(v) if v == "none" || crate::notify::SOUNDS.iter().any(|(n, _)| *n == v) => v.into(),
                 _ => d.sound,
             },
+            call_input: get("calls.input").filter(|v| !v.is_empty()),
+            call_output: get("calls.output").filter(|v| !v.is_empty()),
             hide_content: b("notify.hide_content", d.hide_content),
             badge_dot: b("notify.badge_dot", d.badge_dot),
             bounce_on_mention: b("notify.bounce", d.bounce_on_mention),
@@ -165,6 +172,8 @@ impl AppSettings {
             }
             .into()),
             ("notify.sound", self.sound.clone()),
+            ("calls.input", self.call_input.clone().unwrap_or_default()),
+            ("calls.output", self.call_output.clone().unwrap_or_default()),
             ("notify.hide_content", flag(self.hide_content).into()),
             ("notify.badge_dot", flag(self.badge_dot).into()),
             ("notify.bounce", flag(self.bounce_on_mention).into()),
@@ -257,6 +266,7 @@ pub enum Page {
     Appearance,
     Messages,
     Notifications,
+    Calls,
     Encryption,
     Shortcuts,
     About,
@@ -267,6 +277,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Appearance, "Appearance"),
     (Page::Messages, "Messages"),
     (Page::Notifications, "Notifications"),
+    (Page::Calls, "Calls"),
     (Page::Encryption, "Encryption"),
     (Page::Shortcuts, "Keyboard shortcuts"),
     (Page::About, "About"),
@@ -274,7 +285,7 @@ const PAGES: &[(Page, &str)] = &[
 
 impl Page {
     #[cfg(test)]
-    pub const ALL: &[Page] = &[Page::Accounts, Page::Appearance, Page::Messages, Page::Notifications, Page::Encryption, Page::Shortcuts, Page::About];
+    pub const ALL: &[Page] = &[Page::Accounts, Page::Appearance, Page::Messages, Page::Notifications, Page::Calls, Page::Encryption, Page::Shortcuts, Page::About];
 
     pub fn label(self) -> &'static str {
         PAGES.iter().find(|(p, _)| *p == self).map(|(_, l)| *l).unwrap_or("")
@@ -288,6 +299,7 @@ impl Page {
             Page::Appearance => "appearance",
             Page::Messages => "messages",
             Page::Notifications => "notifications",
+            Page::Calls => "calls",
             Page::Encryption => "encryption",
             Page::Shortcuts => "shortcuts",
             Page::About => "about",
@@ -362,6 +374,8 @@ pub fn anchored(anchors: &[&'static str], reveal: Option<&Reveal>, el: impl Into
 pub struct SettingsView {
     page: Page,
     encryption: Entity<crate::e2ee::SettingsSection>,
+    /// (microphones, speakers), listed when the Calls page opens.
+    audio_devices: (Vec<rustymatter_calls::Device>, Vec<rustymatter_calls::Device>),
     search: Entity<InputState>,
     /// The settings search results (empty query: the page list shows instead).
     results: Vec<crate::settings_index::Hit>,
@@ -400,6 +414,7 @@ impl SettingsView {
         SettingsView {
             page: Page::Accounts,
             encryption,
+            audio_devices: Default::default(),
             search,
             results: Vec::new(),
             selected: 0,
@@ -424,6 +439,18 @@ impl SettingsView {
         if page == Page::Notifications {
             // The user may have changed it in System Settings since.
             crate::notify::refresh_permission();
+        }
+        if page == Page::Calls {
+            let list = cx.background_spawn(async { rustymatter_calls::devices() });
+            cx.spawn(async move |this, cx| {
+                let devices = list.await;
+                this.update(cx, |this, cx| {
+                    this.audio_devices = devices;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
         if page != self.page {
             self.scroll.set_offset(Point::default());
@@ -589,6 +616,33 @@ fn sound_menu(current: &str) -> impl IntoElement {
             }
             menu.max_h(px(360.)).scrollable(true)
         })
+}
+
+/// Picks an audio device. One that was chosen but isn't connected stays chosen; calls use the
+/// system's device until it is back.
+fn device_menu(
+    id: &'static str,
+    devices: &[rustymatter_calls::Device],
+    current: Option<&str>,
+    set: impl Fn(&mut AppSettings, Option<String>) + Copy + 'static,
+) -> impl IntoElement {
+    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+    const SYSTEM: &str = "System default";
+    let label = match current {
+        None => SYSTEM.to_string(),
+        Some(c) => devices.iter().find(|d| d.id == c).map_or("Not connected".to_string(), |d| d.name.clone()),
+    };
+    let (devices, current) = (devices.to_vec(), current.map(str::to_string));
+    Button::new(id).label(label).small().outline().dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+        let item = |label: String, id: Option<String>| {
+            PopupMenuItem::new(label).checked(current == id).on_click(move |_, _, cx| update(cx, |s| set(s, id.clone())))
+        };
+        let mut menu = menu.item(item(SYSTEM.into(), None)).separator();
+        for d in &devices {
+            menu = menu.item(item(d.name.clone(), Some(d.id.clone())));
+        }
+        menu.max_h(px(360.)).scrollable(true)
+    })
 }
 
 fn section_title(text: &'static str) -> Div {
@@ -900,6 +954,25 @@ impl SettingsView {
             ))
     }
 
+    fn calls(&self, cx: &mut Context<Self>) -> Div {
+        let s = settings(cx);
+        let (inputs, outputs) = &self.audio_devices;
+        v_flex()
+            .child(section_title("Voice calls"))
+            .child(self.row(
+                "calls.input",
+                "Microphone",
+                None,
+                device_menu("call-input", inputs, s.call_input.as_deref(), |s, id| s.call_input = id),
+            ))
+            .child(self.row(
+                "calls.output",
+                "Speakers",
+                Some("Also for the ringtone"),
+                device_menu("call-output", outputs, s.call_output.as_deref(), |s, id| s.call_output = id),
+            ))
+    }
+
     fn encryption_page(&self, cx: &mut Context<Self>) -> Div {
         let s = settings(cx);
         v_flex()
@@ -1081,6 +1154,7 @@ impl Render for SettingsView {
             Page::Appearance => self.appearance(cx).into_any_element(),
             Page::Messages => self.messages(cx).into_any_element(),
             Page::Notifications => self.notifications(cx).into_any_element(),
+            Page::Calls => self.calls(cx).into_any_element(),
             Page::Encryption => self.encryption_page(cx).into_any_element(),
             Page::Shortcuts => anchored(&["shortcuts.list"], self.reveal.as_ref(), shortcuts()),
             Page::About => about(self.reveal.as_ref()).into_any_element(),

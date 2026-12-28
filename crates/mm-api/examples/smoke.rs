@@ -46,7 +46,7 @@ fn main() {
     while Instant::now() < until {
         match events.try_recv() {
             Ok(SocketEvent::Event(ev)) => println!("ws event: {}", ev.name()),
-            Ok(SocketEvent::Connected { resumed }) => println!("ws connected (resumed: {resumed})"),
+            Ok(SocketEvent::Connected { resumed, .. }) => println!("ws connected (resumed: {resumed})"),
             Ok(SocketEvent::Disconnected { reason, retry_in, attempt }) => {
                 println!("ws disconnected: {reason} (attempt {attempt}, retry in {retry_in:?})")
             }

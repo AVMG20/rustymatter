@@ -73,6 +73,8 @@ struct Row {
     mentions: u32,
     muted: bool,
     draft: bool,
+    /// A call is going on.
+    call: bool,
     status_emoji: Option<SharedString>,
     /// Second line for DM/GM rows (custom status text, member count).
     subtitle: Option<SharedString>,
@@ -87,7 +89,10 @@ pub struct Sidebar {
 }
 
 impl Sidebar {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        if let Some(calls) = crate::calls::calls(cx) {
+            cx.observe(&calls, |_, _, cx| cx.notify()).detach();
+        }
         Self { session: None, team: None, active: ActiveItem::None, unreads_only: false, _sub: None }
     }
 
@@ -163,6 +168,7 @@ impl Sidebar {
             mentions: unread.mentions,
             muted: unread.muted,
             draft: st.has_draft(id),
+            call: crate::calls::calls(cx).zip(self.session.as_ref()).is_some_and(|(c, s)| c.read(cx).call(s, id, cx).is_some()),
             status_emoji,
         })
     }
@@ -217,6 +223,7 @@ impl Sidebar {
                     }),
             )
             .when_some(row.status_emoji.clone(), |el, e| el.child(div().flex_none().text_size(px(14.)).child(e)))
+            .when(row.call, |el| el.child(ico("phone").with_size(px(13.)).text_color(color(palette::ONLINE))))
             .when(row.draft && !active, |el| el.child(ico("pencil").with_size(px(12.)).text_color(color(palette::MUTED))))
             .when(row.mentions > 0, |el| el.child(ui::unread_badge(row.mentions, true)))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Channel(id.clone()))))

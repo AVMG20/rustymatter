@@ -41,6 +41,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
   <key>NSHumanReadableCopyright</key><string>Rustymatter is not affiliated with Mattermost, Inc.</string>
   <key>NSUserNotificationAlertStyle</key><string>banner</string>
+  <key>NSMicrophoneUsageDescription</key><string>Rustymatter uses the microphone in voice calls.</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <key>CFBundleURLTypes</key><array>
     <dict><key>CFBundleURLName</key><string>Mattermost SSO callback</string><key>CFBundleURLSchemes</key><array><string>mmauth</string></array></dict>

@@ -3,6 +3,7 @@
 //! Every field is `#[serde(default)]`, unknown fields are ignored and `null` is accepted wherever
 //! Mattermost is known to send it instead of an empty collection/string.
 
+use crate::calls::CallEvent;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -839,11 +840,13 @@ pub enum WsEvent {
     ConfigChanged { config: ClientConfig },
     LicenseChanged,
     RoleUpdated,
+    /// An event of the Calls plugin.
+    Call(CallEvent),
     Unknown { event: String, data: Value },
 }
 
 /// Reads `data[key]` which is either a JSON-encoded string or an inline value.
-fn embedded<T: DeserializeOwned>(data: &Value, key: &str) -> Option<T> {
+pub(crate) fn embedded<T: DeserializeOwned>(data: &Value, key: &str) -> Option<T> {
     match data.get(key)? {
         Value::String(s) => serde_json::from_str(s).ok(),
         Value::Null => None,
@@ -851,7 +854,7 @@ fn embedded<T: DeserializeOwned>(data: &Value, key: &str) -> Option<T> {
     }
 }
 
-fn s(data: &Value, key: &str) -> String {
+pub(crate) fn s(data: &Value, key: &str) -> String {
     data.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
 
@@ -871,7 +874,7 @@ fn b(data: &Value, key: &str) -> bool {
     }
 }
 
-fn or(a: String, b: &str) -> String {
+pub(crate) fn or(a: String, b: &str) -> String {
     if a.is_empty() { b.to_string() } else { a }
 }
 
@@ -958,6 +961,7 @@ impl WsEvent {
             WsEvent::ConfigChanged { .. } => "config_changed",
             WsEvent::LicenseChanged => "license_changed",
             WsEvent::RoleUpdated => "role_updated",
+            WsEvent::Call(_) => "call",
             WsEvent::Unknown { event, .. } => event,
         }
     }
@@ -965,6 +969,9 @@ impl WsEvent {
     /// Builds a typed event; anything unknown or malformed becomes `Unknown`.
     pub fn from_parts(event: &str, data: Value, bc: &Broadcast) -> WsEvent {
         let d = &data;
+        if let Some(call) = event.strip_prefix(crate::calls::EVENT_PREFIX).and_then(|e| CallEvent::parse(e, d, bc)) {
+            return WsEvent::Call(call);
+        }
         let parsed = match event {
             "hello" => Some(WsEvent::Hello {
                 server_version: s(d, "server_version"),
