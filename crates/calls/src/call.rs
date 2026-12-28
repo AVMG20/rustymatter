@@ -3,7 +3,8 @@
 use crate::audio::{self, Block, Input, Output, StreamLost};
 use crate::codec::{Decoder, Encoder};
 use crate::mixer::Mixer;
-use crate::{BLOCK, FRAME, RATE, permission, tones};
+use crate::tones::Cue;
+use crate::{BLOCK, FRAME, RATE, permission};
 use mm_api::calls::{CallEvent, EVENT_PREFIX};
 use mm_api::models::WsEvent;
 use mm_api::{ActionData, SecretToken, SocketEvent, SocketHandle};
@@ -67,8 +68,7 @@ enum Cmd {
     /// macOS answered whether the microphone may be used.
     MicAllowed(bool),
     Devices { input: Option<String>, output: Option<String> },
-    /// Someone else joined (or left): play the sound.
-    Tone { joined: bool },
+    Play(Cue),
     Leave,
     TcpConnected(TcpStream, SocketAddr),
 }
@@ -90,8 +90,9 @@ impl CallHandle {
     pub fn set_devices(&self, input: Option<String>, output: Option<String>) {
         let _ = self.cmd.send(Cmd::Devices { input, output });
     }
-    pub fn play_joined(&self, joined: bool) {
-        let _ = self.cmd.send(Cmd::Tone { joined });
+    /// Plays a sound over the call; only I hear it.
+    pub fn play(&self, cue: Cue) {
+        let _ = self.cmd.send(Cmd::Play(cue));
     }
 }
 
@@ -377,7 +378,7 @@ impl Worker {
                     self.open_output();
                 }
             }
-            Cmd::Tone { joined } => self.tone(joined),
+            Cmd::Play(cue) => self.play(cue),
             Cmd::TcpConnected(stream, remote) => {
                 if let Err(e) = self.add_tcp(stream, remote) {
                     log::info!("call: tcp {remote}: {e}");
@@ -387,8 +388,8 @@ impl Worker {
         true
     }
 
-    fn tone(&self, joined: bool) {
-        audio::lock(&self.mixer).play(&if joined { tones::joined() } else { tones::left() });
+    fn play(&self, cue: Cue) {
+        audio::lock(&self.mixer).play(&cue.samples());
     }
 
     fn set_muted(&mut self, muted: bool) {
@@ -396,6 +397,9 @@ impl Worker {
             self.muted = muted;
             self.frame.clear();
             self.talkspurt = true;
+            if self.connected {
+                self.play(if muted { Cue::Muted } else { Cue::Unmuted });
+            }
             // Before the join there is nobody to mute; it sends the state itself.
             if self.peer.is_some() {
                 self.send_muted();

@@ -12,7 +12,7 @@ ringing, the views) is in `src/calls`.
 | `codec.rs` | Opus (`opus-rs`), concealment of lost packets |
 | `resample.rs` | Devices that don't run at 48 kHz |
 | `permission.rs` | Asking for the microphone (macOS) |
-| `tones.rs` | The ringtone, and the sounds for joining and leaving |
+| `tones.rs` | The ringtone, the tone while calling someone, and the sounds for joining and leaving |
 
 ## How a call works
 

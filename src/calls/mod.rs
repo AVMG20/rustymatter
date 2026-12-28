@@ -12,7 +12,7 @@ use crate::settings;
 use crate::ui::toast_error;
 use gpui::*;
 use mm_api::calls::{Call, CallEvent, CallsConfig, ChannelCalls};
-use rustymatter_calls::{CallConfig, CallHandle, CallUpdate, Ringer};
+use rustymatter_calls::{CallConfig, CallHandle, CallUpdate, Cue, Ring, Ringer};
 use state::ServerCalls;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -36,9 +36,14 @@ pub struct Active {
     pub phase: Phase,
     /// What I asked for; the server's view of it follows.
     pub muted: bool,
+    /// I called and nobody has answered yet: the tone I hear meanwhile.
+    ringback: Option<Ringback>,
     handle: CallHandle,
     _updates: Task<()>,
 }
+
+/// Waiting for an answer; the sound is missing in silent test runs.
+struct Ringback(#[allow(dead_code)] Option<Ringer>);
 
 impl Active {
     fn is_in(&self, session: &Entity<Session>, channel_id: &str) -> bool {
@@ -111,6 +116,13 @@ fn test_tone() -> Option<f32> {
     std::env::var("RUSTYMATTER_CALL_TONE").ok()?.parse().ok()
 }
 
+/// Hung up, not answered, or cut off: without a sound that goes unnoticed.
+fn play_ended(cx: &App) {
+    if test_tone().is_none() {
+        Cue::Ended.play(settings::settings(cx).call_output);
+    }
+}
+
 fn server_id(session: &Entity<Session>, cx: &App) -> String {
     session.read(cx).state.server.id.clone()
 }
@@ -172,6 +184,8 @@ impl Calls {
             output: app.call_output,
             test_tone: test_tone(),
         };
+        let starting = self.call(session, channel_id, cx).is_none();
+        let speakers = config.output.clone();
         let handle = match rustymatter_calls::join(config) {
             Ok(h) => h,
             Err(e) => return toast_error(format!("Can't start the call: {e}"), cx),
@@ -196,6 +210,8 @@ impl Calls {
             session_id: Id::new(),
             phase: Phase::Connecting,
             muted: !private,
+            // From the first moment: connecting takes a second, and silence feels broken.
+            ringback: (private && starting).then(|| Ringback(test_tone().is_none().then(|| Ringer::start(Ring::Outgoing, speakers)))),
             handle,
             _updates: task,
         });
@@ -204,6 +220,7 @@ impl Calls {
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         if self.active.take().is_some() {
+            play_ended(cx);
             cx.notify();
         }
     }
@@ -244,8 +261,8 @@ impl Calls {
         match u {
             CallUpdate::Joined { session_id } => a.session_id = session_id,
             CallUpdate::Connected => {
-                if a.phase == Phase::Connecting {
-                    a.handle.play_joined(true);
+                if a.phase == Phase::Connecting && a.ringback.is_none() {
+                    a.handle.play(Cue::Joined);
                 }
                 a.phase = Phase::Connected;
             }
@@ -254,6 +271,7 @@ impl Calls {
             CallUpdate::Problem(text) => toast_error(text, cx),
             CallUpdate::Ended { error } => {
                 self.active = None;
+                play_ended(cx);
                 if let Some(e) = error {
                     toast_error(e, cx);
                 }
@@ -322,6 +340,7 @@ impl Calls {
         server.load(config, channels);
         let users: Vec<Id> = server.calls().flat_map(|(_, c)| c.sessions.iter().map(|s| s.user_id.clone())).collect();
         let ongoing: Vec<Id> = server.calls().map(|(id, _)| id.clone()).collect();
+        self.check_answered(cx);
         session.update(cx, |s, cx| s.ensure_users(&users, cx));
         // A call may have ended, or started ringing, while this computer was away.
         self.stop_ringing(|i| i.session == *session && !ongoing.contains(&i.channel_id), cx);
@@ -339,6 +358,7 @@ impl Calls {
         let me = session.read(cx).state.me.clone();
         log::debug!("{ev:?}");
         self.servers.entry(server_id(session, cx)).or_default().apply(ev, &me);
+        self.check_answered(cx);
         match ev {
             CallEvent::Started { channel_id, .. } => self.ring(session, channel_id, cx),
             CallEvent::Joined { channel_id, user_id, session_id } => {
@@ -347,12 +367,12 @@ impl Calls {
                     // Answered here or on another device.
                     self.stop_ringing(|i| i.session == *session && i.channel_id == *channel_id, cx);
                 } else if let Some(a) = self.active.as_ref().filter(|a| a.is_in(session, channel_id) && a.session_id != *session_id) {
-                    a.handle.play_joined(true);
+                    a.handle.play(Cue::Joined);
                 }
             }
             CallEvent::Left { channel_id, session_id, .. } => {
                 if let Some(a) = self.active.as_ref().filter(|a| a.is_in(session, channel_id) && a.session_id != *session_id) {
-                    a.handle.play_joined(false);
+                    a.handle.play(Cue::Left);
                 }
                 if self.call(session, channel_id, cx).is_none() {
                     self.stop_ringing(|i| i.session == *session && i.channel_id == *channel_id, cx);
@@ -367,13 +387,26 @@ impl Calls {
 
     // ---- ringing -------------------------------------------------------------------------------
 
-    /// Rings for a channel's call, if it is one that should.
+    /// Ends the tone I hear while calling once somebody else is in the call. It doesn't come back
+    /// when they leave.
+    fn check_answered(&mut self, cx: &App) {
+        let Some(a) = self.active.as_ref().filter(|a| a.ringback.is_some()) else { return };
+        let me = &a.session.read(cx).state.me;
+        let answered = self.call(&a.session, &a.channel_id, cx).is_some_and(|c| c.sessions.iter().any(|s| s.user_id != *me));
+        if let Some(a) = self.active.as_mut().filter(|_| answered) {
+            log::debug!("answered");
+            a.ringback = None;
+        }
+    }
+
+    /// Rings for a channel's call, if it is one that should. The server's own "enable ringing"
+    /// setting is off by default and only meant for Mattermost's apps: being called without hearing
+    /// it is no use, so it doesn't count here.
     fn ring(&mut self, session: &Entity<Session>, channel_id: &str, cx: &mut Context<Self>) {
         let st = &session.read(cx).state;
         let Some(server) = self.servers.get(&st.server.id) else { return };
         let Some(call) = server.call(channel_id) else { return };
-        let rings = server.config.as_ref().is_some_and(|c| c.ringing)
-            && st.channels.get(channel_id).is_some_and(|c| c.kind.is_dm_or_gm())
+        let rings = st.channels.get(channel_id).is_some_and(|c| c.kind.is_dm_or_gm())
             && call.owner_id != st.me
             && !call.sessions.iter().any(|s| s.user_id == st.me)
             && !call.dismissed_notification.contains_key(&st.me)
@@ -395,7 +428,7 @@ impl Calls {
         self.incoming.push(Incoming { session: session.clone(), channel_id: channel_id.to_string(), caller_id, call_id, _timeout: timeout });
         // While I'm talking, seeing it is enough.
         if self.active.is_none() && self.ringer.is_none() && test_tone().is_none() {
-            self.ringer = Some(Ringer::start(settings::settings(cx).call_output));
+            self.ringer = Some(Ringer::start(Ring::Incoming, settings::settings(cx).call_output));
         }
         cx.notify();
     }

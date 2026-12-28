@@ -2,7 +2,7 @@
 //!
 //! `join` starts one thread per call that owns everything the call needs: its own WebSocket for
 //! signaling, the WebRTC connection to the server (which forwards everybody's audio) and the audio
-//! devices. Nothing here runs outside a call, except a `Ringer` while a call comes in.
+//! devices. Nothing here runs outside a call, except a `Ringer` while a call comes in or goes out.
 //! Written from the plugin's observable protocol; see `README.md`.
 
 mod audio;
@@ -15,7 +15,7 @@ mod tones;
 
 pub use audio::{Device, devices};
 pub use call::{CallConfig, CallHandle, CallUpdate, join};
-pub use tones::Ringer;
+pub use tones::{Cue, Ring, Ringer};
 
 /// Sample rate of everything between the devices and the codec (mono).
 pub(crate) const RATE: u32 = 48_000;

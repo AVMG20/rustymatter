@@ -26,9 +26,6 @@ pub struct CallsConfig {
     /// Calls outside direct messages (needs a paid licence).
     #[serde(rename = "GroupCallsAllowed", deserialize_with = "nd")]
     pub group_calls: bool,
-    /// Ring for calls in direct and group messages.
-    #[serde(rename = "EnableRinging", deserialize_with = "nd")]
-    pub ringing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

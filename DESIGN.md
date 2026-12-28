@@ -594,8 +594,10 @@ With Mattermost's Calls plugin; the protocol is in `crates/calls/README.md`.
 - Call panel at the bottom of the sidebar: state, mute, leave, participants with a ring around who is
   speaking. It floats when the sidebar is hidden or Settings is open.
 - Direct and group messages start with the microphone on, channel calls muted.
-- Incoming calls in direct and group messages show a card and ring for 40 s, if the server has ringing
-  on. Not in Do Not Disturb or for muted conversations; without sound while in another call.
+- Incoming calls in direct and group messages show a card and ring for 40 s, also when the server's own
+  ringing setting is off (its default). Not in Do Not Disturb or for muted conversations; without sound while in another call.
+- Sounds: someone joins or leaves, my microphone goes on or off, the call ends.
+- Calling someone in a direct or group message plays a ringing tone until the first person answers.
 - The call thread and the devices exist only during a call. The microphone opens at the first unmute.
 
 ## 6. Library notes (read the source — these crates are newer than your training data)

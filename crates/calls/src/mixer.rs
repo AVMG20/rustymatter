@@ -47,8 +47,12 @@ impl Mixer {
         }
     }
 
+    /// Queues a sound, unless some are waiting already: ten people joining at once is one or two
+    /// sounds, not ten in a row.
     pub fn play(&mut self, tone: &[f32]) {
-        self.tone.extend(tone);
+        if self.tone.len() < 200 * MS {
+            self.tone.extend(tone);
+        }
     }
 
     /// The next 10 ms.
@@ -107,6 +111,15 @@ mod tests {
         m.push(3, &[0.9; 2880]);
         let loud = block(&mut m);
         assert!(loud > 0.8 && loud < 1.0, "{loud}");
+    }
+
+    #[test]
+    fn many_sounds_at_once_do_not_pile_up() {
+        let mut m = Mixer::default();
+        for _ in 0..10 {
+            m.play(&[0.1; 250 * MS]);
+        }
+        assert_eq!(m.tone.len(), 250 * MS);
     }
 
     #[test]

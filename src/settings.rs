@@ -968,7 +968,7 @@ impl SettingsView {
             .child(self.row(
                 "calls.output",
                 "Speakers",
-                Some("Also for the ringtone"),
+                Some("Also for the ringing"),
                 device_menu("call-output", outputs, s.call_output.as_deref(), |s, id| s.call_output = id),
             ))
     }
