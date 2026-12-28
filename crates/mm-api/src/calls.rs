@@ -26,6 +26,16 @@ pub struct CallsConfig {
     /// Calls outside direct messages (needs a paid licence).
     #[serde(rename = "GroupCallsAllowed", deserialize_with = "nd")]
     pub group_calls: bool,
+    #[serde(rename = "ICEServersConfigs", deserialize_with = "nd")]
+    pub ice_servers: Vec<IceServer>,
+}
+
+/// STUN or TURN servers, as in WebRTC's `RTCIceServer`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IceServer {
+    #[serde(deserialize_with = "nd")]
+    pub urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

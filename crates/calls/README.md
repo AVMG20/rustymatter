@@ -10,6 +10,7 @@ ringing, the views) is in `src/calls`.
 | `audio.rs` | Microphone and speakers (`cpal`), 10 ms blocks of 48 kHz mono on our side |
 | `mixer.rs` | A jitter buffer per participant, mixed for the speakers |
 | `codec.rs` | Opus (`opus-rs`), concealment of lost packets |
+| `stun.rs` | Finding our public address |
 | `resample.rs` | Devices that don't run at 48 kHz |
 | `permission.rs` | Asking for the microphone (macOS) |
 | `tones.rs` | The ringtone, the tone while calling someone, and the sounds for joining and leaving |
@@ -25,6 +26,9 @@ ringing, the views) is in `src/calls`.
 3. We send an SDP offer with a data channel named `calls-dc` and one audio line. SDP is
    zlib-compressed JSON in a MessagePack frame. The server's answer and ICE candidates come back in
    `signal` events. The server adds nobody's audio before the data channel is open.
+   We also ask the STUN servers from the plugin's configuration for our public address and send it
+   in an `ice` message. A server behind NAT, or with its port closed, can only be reached once it has
+   sent something to that address itself.
 4. Whenever somebody's audio is added or removed, the server sends an offer and we answer. We never
    offer again ourselves, so offers can't cross and the plugin's signaling lock isn't needed.
 5. `mute` / `unmute` tell the others; while muted no audio is sent. The audio level in each packet
@@ -51,8 +55,9 @@ test a whole call:
 RUSTYMATTER_DEV_TOKEN=… cargo run -p rustymatter-calls --example tone -- http://127.0.0.1:8065 <channel id> 440
 ```
 
-The dev server's container has to publish port 8443 (UDP and TCP) on an address of this computer
-other than 127.0.0.1, with that address as the plugin's "ICE Host Override". Debug builds of the app
+A plain Mattermost container (`mattermost/mattermost-preview`) will do, without publishing the media
+port: it reaches this computer's network address by itself. Turn on "Test mode: off" for the plugin,
+or call as a system admin. Debug builds of the app
 send a tone instead of using the devices with `RUSTYMATTER_CALL_TONE=440`, and
 `RUSTYMATTER_CALL_TCP=1` makes them ignore the server's UDP address.
 

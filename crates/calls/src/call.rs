@@ -4,7 +4,7 @@ use crate::audio::{self, Block, Input, Output, StreamLost};
 use crate::codec::{Decoder, Encoder};
 use crate::mixer::Mixer;
 use crate::tones::Cue;
-use crate::{BLOCK, FRAME, RATE, permission};
+use crate::{BLOCK, FRAME, RATE, permission, stun};
 use mm_api::calls::{CallEvent, EVENT_PREFIX};
 use mm_api::models::WsEvent;
 use mm_api::{ActionData, SecretToken, SocketEvent, SocketHandle};
@@ -25,6 +25,9 @@ use str0m::{Candidate, Event, IceConnectionState, Input as RtcInput, Output as R
 /// How long joining may take, and how long a connection may be gone before the call ends.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const LOST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Between two tries of a STUN request, and how many there are.
+const STUN_RETRY: Duration = Duration::from_millis(500);
+const STUN_TRIES: u32 = 6;
 /// Longest nap of the thread: bounds the delay of outgoing audio and of commands.
 const TICK: Duration = Duration::from_millis(5);
 
@@ -36,6 +39,8 @@ pub struct CallConfig {
     /// Post of the ringing call being answered: the server then refuses to start a new call when
     /// that one is already over. "" = join the channel's call or start one.
     pub expected_post_id: String,
+    /// ICE servers of the plugin's configuration; only `stun:` URLs are used.
+    pub ice_servers: Vec<String>,
     /// `Device::id`s, `None` = the system default.
     pub input: Option<String>,
     pub output: Option<String>,
@@ -71,6 +76,8 @@ enum Cmd {
     Play(Cue),
     Leave,
     TcpConnected(TcpStream, SocketAddr),
+    /// Address of a STUN server.
+    Stun(SocketAddr),
 }
 
 /// A running call. Dropping it leaves the call.
@@ -130,6 +137,14 @@ struct Tcp {
     outbox: Vec<u8>,
 }
 
+/// A question to a STUN server that wasn't answered yet.
+struct StunQuery {
+    server: SocketAddr,
+    id: [u8; 12],
+    next: Instant,
+    left: u32,
+}
+
 struct Peer {
     rtc: Rtc,
     /// My audio; the server may also send someone else's on it.
@@ -155,6 +170,9 @@ struct Worker {
     /// Address of `udp` as the network knows it.
     local: SocketAddr,
     tcp: Vec<Tcp>,
+    stun: Vec<StunQuery>,
+    /// The server's candidates, to explain a failed connection in the log.
+    offered: Vec<String>,
     peer: Option<Peer>,
     started: Instant,
     connected: bool,
@@ -237,6 +255,8 @@ impl Worker {
             udp,
             local,
             tcp: Vec::new(),
+            stun: Vec::new(),
+            offered: Vec::new(),
             peer: None,
             started: Instant::now(),
             connected: false,
@@ -298,6 +318,7 @@ impl Worker {
             self.audio_devices();
             self.send_audio();
             self.read_tcp();
+            self.ask_stun();
             let next = self.drain()?;
             self.check_timeouts()?;
 
@@ -327,10 +348,11 @@ impl Worker {
 
     fn check_timeouts(&mut self) -> Result<(), String> {
         if !self.connected && self.lost.is_none() && self.started.elapsed() > CONNECT_TIMEOUT {
+            log::warn!("call: no media connection; the server offered {:?}", self.offered);
             return Err(if self.session_id.is_empty() {
                 "The server didn't answer.".into()
             } else {
-                "No audio connection to the server. The network may block it (port 8443 by default).".into()
+                "No audio connection to the server. The network or the server's firewall may block it (port 8443 by default).".into()
             });
         }
         if self.lost.is_some_and(|t| t.elapsed() > LOST_TIMEOUT) {
@@ -384,6 +406,12 @@ impl Worker {
                     log::info!("call: tcp {remote}: {e}");
                 }
             }
+            Cmd::Stun(server) => self.stun.push(StunQuery {
+                server,
+                id: std::array::from_fn(|_| fastrand::u8(..)),
+                next: Instant::now(),
+                left: STUN_TRIES,
+            }),
         }
         true
     }
@@ -487,11 +515,16 @@ impl Worker {
             .set_reordering_size_audio(4)
             .set_reordering_timeout_audio(Some(Duration::from_millis(40)))
             .build(Instant::now());
-        match Candidate::host(self.local, Protocol::Udp) {
-            Ok(c) => {
-                rtc.add_local_candidate(c);
+        // The media server may be elsewhere than the chat server, which a VPN or a local proxy can
+        // put on another network: offer the address for the internet at large as well.
+        let internet = route(SocketAddr::from(([1, 1, 1, 1], 443))).map(|ip| SocketAddr::new(ip, self.local.port()));
+        for addr in [Some(self.local), internet.filter(|a| *a != self.local)].into_iter().flatten() {
+            match Candidate::host(addr, Protocol::Udp) {
+                Ok(c) => {
+                    rtc.add_local_candidate(c);
+                }
+                Err(e) => log::warn!("call: {addr}: {e}"),
             }
-            Err(e) => log::warn!("call: {}: {e}", self.local),
         }
         let mut change = rtc.sdp_api();
         // The server sends nobody's audio before this channel (with this label) is open.
@@ -500,7 +533,53 @@ impl Worker {
         let (offer, pending) = change.apply().ok_or("Can't create the audio connection.")?;
         self.send_sdp("offer", &offer.to_sdp_string());
         self.peer = Some(Peer { rtc, mid, pending: Some(pending), early: Vec::new() });
+        self.find_stun_servers();
         Ok(())
+    }
+
+    /// Looks up the STUN servers' addresses on a thread of their own.
+    fn find_stun_servers(&self) {
+        let (urls, tx) = (self.config.ice_servers.clone(), self.cmd_tx.clone());
+        if urls.is_empty() {
+            return;
+        }
+        let run = move || {
+            for addr in urls.iter().filter_map(|u| stun::resolve(u)) {
+                let _ = tx.send(Cmd::Stun(addr));
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("call-stun".into()).spawn(run) {
+            log::warn!("call: {e}");
+        }
+    }
+
+    fn ask_stun(&mut self) {
+        let now = Instant::now();
+        self.stun.retain_mut(|q| {
+            if now < q.next {
+                return true;
+            }
+            if q.left == 0 {
+                log::info!("call: no answer from the STUN server {}", q.server);
+                return false;
+            }
+            q.left -= 1;
+            q.next = now + STUN_RETRY;
+            let _ = self.udp.send_to(&stun::request(&q.id), q.server);
+            true
+        });
+    }
+
+    /// Tells the server the public address of our socket.
+    fn stun_answer(&mut self, packet: &[u8]) {
+        let Some(addr) = stun::mapped_address(packet).filter(|a| *a != self.local) else { return };
+        let (Some(p), Ok(c)) = (&mut self.peer, Candidate::server_reflexive(addr, self.local, Protocol::Udp)) else { return };
+        log::debug!("call: my candidate {c}");
+        let init = json!({ "candidate": c.to_sdp_string(), "sdpMid": p.mid.to_string(), "sdpMLineIndex": 0 });
+        // `None` = known already, from another STUN server.
+        if p.rtc.add_local_candidate(c).is_some() {
+            self.action("ice", ActionData::Json(json!({ "data": init.to_string() })));
+        }
     }
 
     fn send_sdp(&self, kind: &str, sdp: &str) {
@@ -549,6 +628,7 @@ impl Worker {
 
     fn add_candidate(&mut self, c: Candidate) {
         log::debug!("call: server candidate {c}");
+        self.offered.push(c.to_string());
         if c.proto() == Protocol::Tcp && c.tcptype() != Some(TcpType::Active) {
             let (addr, tx) = (c.addr(), self.cmd_tx.clone());
             let _ = std::thread::Builder::new().name("call-tcp".into()).spawn(move || {
@@ -582,6 +662,10 @@ impl Worker {
     // ---- network -------------------------------------------------------------------------------
 
     fn receive(&mut self, proto: Protocol, source: SocketAddr, destination: SocketAddr, data: &[u8]) {
+        if let Some(i) = self.stun.iter().position(|q| q.server == source && stun::is_answer(data, &q.id)) {
+            self.stun.swap_remove(i);
+            return self.stun_answer(data);
+        }
         let Some(p) = &mut self.peer else { return };
         let Ok(contents) = data.try_into() else { return };
         let input = RtcInput::Receive(Instant::now(), Receive { proto, source, destination, contents });
@@ -653,7 +737,9 @@ impl Worker {
                 self.lost = None;
                 self.update(CallUpdate::Connected);
             }
-            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+            // Also reported when the first candidates fail while others are still to come: then the
+            // time limit for connecting decides.
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) if self.connected => {
                 self.lost = Some(Instant::now());
                 self.update(CallUpdate::Reconnecting);
             }
@@ -807,14 +893,16 @@ impl Tcp {
     }
 }
 
-/// The address this computer uses to reach the server. Connecting a UDP socket sends nothing, it
-/// only looks up the route.
+/// The address this computer uses to reach `to`. Connecting a UDP socket sends nothing, it only
+/// looks up the route.
+fn route(to: SocketAddr) -> Option<IpAddr> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect(to).ok()?;
+    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+/// The address this computer uses to reach the chat server.
 fn local_ip(server_url: &str) -> IpAddr {
-    let route = |to: SocketAddr| {
-        let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-        s.connect(to).ok()?;
-        s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
-    };
     let host = server_url.split("://").last().unwrap_or("").split('/').next().unwrap_or("");
     let addrs = if host.contains(':') { host.to_socket_addrs() } else { (host, 443).to_socket_addrs() };
     addrs

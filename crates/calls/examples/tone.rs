@@ -25,6 +25,7 @@ fn main() {
         token: mm_api::SecretToken::new(std::env::var("RUSTYMATTER_DEV_TOKEN").expect("token")),
         channel_id: args[2].clone(),
         expected_post_id: String::new(),
+        ice_servers: std::env::var("ICE_SERVERS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default(),
         input: None,
         output: None,
         test_tone: Some(args[3].parse().expect("hz")),

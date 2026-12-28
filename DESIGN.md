@@ -596,6 +596,8 @@ With Mattermost's Calls plugin; the protocol is in `crates/calls/README.md`.
 - Direct and group messages start with the microphone on, channel calls muted.
 - Incoming calls in direct and group messages show a card and ring for 40 s, also when the server's own
   ringing setting is off (its default). Not in Do Not Disturb or for muted conversations; without sound while in another call.
+- The message of a call is a card (`src/calls/card.rs`): in progress with Join, ended with its duration,
+  missed, canceled or declined.
 - Sounds: someone joins or leaves, my microphone goes on or off, the call ends.
 - Calling someone in a direct or group message plays a ringing tone until the first person answers.
 - The call thread and the devices exist only during a call. The microphone opens at the first unmute.

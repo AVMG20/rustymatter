@@ -10,6 +10,7 @@ serde_json = { workspace = true }
 log = { workspace = true }
 async-channel = "2"
 flate2 = "1"
+fastrand = "2"
 cpal = "0.18"
 # WebRTC (ICE, DTLS, SRTP, SCTP) without I/O of its own; pure Rust crypto so no C toolchain is needed.
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }

@@ -151,6 +151,8 @@ struct PostVm {
     files_view: super::media::FilesView,
     embeds: Vec<Embed>,
     attachments: Option<serde_json::Value>,
+    /// The message of a voice call: a card instead of its text.
+    call: Option<crate::calls::CallCard>,
     can_edit: bool,
     can_delete: bool,
     icon_override: Option<String>,
@@ -280,6 +282,7 @@ impl MessagePane {
             embeds: if deleted { Vec::new() } else if let Some(url) = &sealed_gif { vec![image_embed(url)] } else { post.metadata.embeds.clone() },
             // The Calls plugin repeats its text in an attachment, for clients that don't know it.
             attachments: post.props.get("attachments").filter(|_| !call).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())).cloned(),
+            call: crate::calls::CallCard::new(post, &self.session, cx),
             // Encrypted posts are resealed on edit, so only posts this device can read are editable.
             can_edit: state.can_edit(id)
                 && (!post.is_encrypted() || matches!(entry.revealed, Some(crate::session::Revealed::Text { .. }))),
@@ -362,6 +365,8 @@ impl MessagePane {
                         )
                         .children(edited),
                 );
+            } else if let Some(call) = &vm.call {
+                body = body.child(call.render(id, &self.session));
             } else if vm.has_text {
                 let doc = markdown_view::rendered_post(&self.session, id, cx);
                 mentions_me = doc.mentions_me && vm.user_id != self.session.read(cx).state.me;

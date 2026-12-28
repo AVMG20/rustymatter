@@ -3,9 +3,11 @@
 //! observe it. See `crates/calls/README.md`.
 
 mod bar;
+mod card;
 mod state;
 
 pub use bar::{CallBar, IncomingCalls, OpenCall};
+pub use card::CallCard;
 
 use crate::session::{ChannelType, Id, Presence, Session, SessionEvent, Sessions, now_ms};
 use crate::settings;
@@ -175,11 +177,18 @@ impl Calls {
         let client = session.read(cx).client();
         let Some(token) = client.token().cloned() else { return };
         let app = settings::settings(cx);
+        let ice_servers = self
+            .servers
+            .get(&server_id(session, cx))
+            .and_then(|s| s.config.as_ref())
+            .map(|c| c.ice_servers.iter().flat_map(|s| s.urls.clone()).collect())
+            .unwrap_or_default();
         let config = CallConfig {
             server_url: client.base_url().to_string(),
             token,
             channel_id: channel_id.to_string(),
             expected_post_id,
+            ice_servers,
             input: app.call_input,
             output: app.call_output,
             test_tone: test_tone(),

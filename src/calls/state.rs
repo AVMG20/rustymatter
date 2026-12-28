@@ -177,7 +177,7 @@ mod tests {
         st.load(CallsConfig { default_enabled: true, ..Default::default() }, vec![off]);
         assert!(st.can_start("c", true, false) && !st.can_start("c", false, false), "direct messages only without a licence");
         assert!(!st.can_start("off", true, true));
-        st.load(CallsConfig { default_enabled: false, group_calls: true }, vec![]);
+        st.load(CallsConfig { default_enabled: false, group_calls: true, ..Default::default() }, vec![]);
         assert!(st.can_start("c", false, true) && !st.can_start("c", false, false), "test mode: admins only");
         st.apply(&CallEvent::ChannelEnabled { channel_id: "c".into(), enabled: true }, "me");
         assert!(st.can_start("c", false, false));

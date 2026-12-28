@@ -157,6 +157,10 @@ impl MessagePane {
         // Appearance settings apply live: text size, large emoji (and the server display prefs,
         // see `SessionEvent::Sidebar`).
         subs.push(cx.observe_global::<crate::settings::AppSettings>(|this, cx| this.refresh_display(cx)));
+        // The cards of ongoing calls.
+        if let Some(calls) = crate::calls::calls(cx) {
+            subs.push(cx.observe(&calls, |_, _, cx| cx.notify()));
+        }
         // The E2EE registry changes when keys load or the lock toggles: re-render posts.
         if let Some(registry) = crate::e2ee::registry(cx) {
             subs.push(cx.observe(&registry, |_, _, cx| cx.notify()));

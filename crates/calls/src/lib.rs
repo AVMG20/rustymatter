@@ -11,6 +11,7 @@ mod codec;
 mod mixer;
 mod permission;
 mod resample;
+mod stun;
 mod tones;
 
 pub use audio::{Device, devices};

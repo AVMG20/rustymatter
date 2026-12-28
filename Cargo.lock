@@ -6828,6 +6828,7 @@ dependencies = [
  "async-channel",
  "block2 0.6.2",
  "cpal",
+ "fastrand",
  "flate2",
  "log",
  "mm-api",
